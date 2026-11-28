@@ -30,6 +30,7 @@
 (declare-function lm-header "lisp-mnt")
 (declare-function ewoc-buffer "ewoc" (ewoc))
 (declare-function package-build-archive "package-build")
+(declare-function package-lint-buffer "package-lint")
 (defvar package-build-working-dir)
 (defvar package-build-archive-dir)
 (defvar package-build-recipes-dir)
@@ -547,8 +548,9 @@ FILE-OR-BUFFER is a file path or live buffer.  Returns a list of error strings."
 (defun builder-elisp-check-docstrings (file-or-buffer &optional max-col)
   "Check docstrings in FILE-OR-BUFFER for width violations.
 Width violations are lines exceeding MAX-COL (default 80).
-Checks first lines of all definitions and all lines of `defcustom'.
-Returns a list of error strings."
+Checks every line of docstrings in `defun', `defmacro', `cl-defun',
+`cl-defmacro', `defvar', and `defcustom', matching Emacs 29+
+`docstrings-wide'.  Returns a list of error strings."
   (let ((limit (or max-col 80))
         errors)
     (with-current-buffer (if (bufferp file-or-buffer)
@@ -562,21 +564,78 @@ Returns a list of error strings."
               (`(,(and type (or 'defcustom 'defvar 'defun 'defmacro 'cl-defun 'cl-defmacro)) ,sym . ,_)
                (let ((doc (nth 3 form)))
                  (when (stringp doc)
-                   (let ((lines (split-string doc "\n")))
-                     (let ((first-line (car lines)))
-                       (when (> (length first-line) limit)
-                         (push (format "Docstring first line for `%s' exceeds %d characters (%d chars)"
-                                       sym limit (length first-line))
-                               errors)))
-                     (when (eq type 'defcustom)
-                       (seq-do-indexed
-                        (lambda (line idx)
-                          (when (and (> idx 0) (> (length line) limit))
-                            (push (format "Defcustom `%s' docstring line %d exceeds %d characters (%d chars)"
-                                          sym (1+ idx) limit (length line))
-                                  errors)))
-                        lines)))))))))))
+                   (seq-do-indexed
+                    (lambda (line idx)
+                      (when (> (length line) limit)
+                        (push (if (zerop idx)
+                                  (format "Docstring first line for `%s' exceeds %d characters (%d chars)"
+                                          sym limit (length line))
+                                (format "%s `%s' docstring line %d exceeds %d characters (%d chars)"
+                                        (capitalize (symbol-name type))
+                                        sym (1+ idx) limit (length line)))
+                              errors)))
+                    (split-string doc "\n"))))))))))
     (nreverse errors)))
+
+(defun builder-elisp--ci-loads-test-dir-p (root)
+  "Return non-nil if ROOT's CI workflows put `test' in `load-paths'."
+  (let ((workflow-dir (f-join root ".github" "workflows"))
+        found)
+    (when (file-directory-p workflow-dir)
+      (seq-do (lambda (file)
+                (with-temp-buffer
+                  (insert-file-contents file)
+                  (when (re-search-forward
+                         "load-paths[[:space:]]*:[^\n]*\\btest\\b" nil t)
+                    (setq found t))))
+              (f-entries workflow-dir
+                         (lambda (f) (member (file-name-extension f) '("yml" "yaml"))))))
+    found))
+
+(defun builder-elisp-check-test-files (root)
+  "Check that test files under ROOT/test load local helpers safely in CI.
+Flags `test/*.el' files that `require' a local helper in `test/' without
+adding their directory to `load-path', when CI workflows do not pass
+`test' in `load-paths'.  Returns a list of (:file FILE :message MSG) plists."
+  (let* ((test-dir (f-join root "test"))
+         findings)
+    (when (and (file-directory-p test-dir)
+               (not (builder-elisp--ci-loads-test-dir-p root)))
+      (let* ((all-el (f-entries test-dir (lambda (f) (string-suffix-p ".el" f))))
+             (helpers (thread-last all-el
+                        (seq-remove (lambda (f)
+                                      (string-prefix-p "test-" (file-name-nondirectory f))))
+                        (seq-map (lambda (f) (intern (file-name-base f))))))
+             (helper-set (if (file-exists-p (f-join test-dir "test-helper.el"))
+                             (cons 'test-helper helpers)
+                           helpers)))
+        (when helper-set
+          (seq-do
+           (lambda (file)
+             (unless (equal (file-name-nondirectory file) "test-helper.el")
+               (with-temp-buffer
+                 (insert-file-contents file)
+                 (goto-char (point-min))
+                 (let ((form nil)
+                       (sets-load-path nil))
+                   (while (setq form (ignore-errors (read (current-buffer))))
+                     (cond
+                      ((and (consp form)
+                            (memq (car form) '(add-to-list push setq))
+                            (string-match-p "load-path" (format "%S" form)))
+                       (setq sets-load-path t))
+                      ((and (not sets-load-path)
+                            (consp form)
+                            (eq (car form) 'require)
+                            (consp (cadr form))
+                            (eq (car (cadr form)) 'quote)
+                            (memq (cadr (cadr form)) helper-set))
+                       (push (list :file file
+                                   :message (format "Requires local test helper `%s' without adding test dir to `load-path'"
+                                                    (cadr (cadr form))))
+                             findings))))))))
+           all-el))))
+    (nreverse findings)))
 
 (defun builder-elisp-check-ci-workflows (root)
   "Check that ROOT's CI workflows opt into ELPAish when required.
@@ -593,7 +652,7 @@ Returns a list of error strings."
         (seq-do (lambda (file)
                   (with-temp-buffer
                     (insert-file-contents file)
-                    (when (re-search-forward "\\(ELISP_CI_ELPAISH\\|elpaish[[:space:]]*:[[:space:]]*true\\|include-elpaish[[:space:]]*:[[:space:]]*true\\)" nil t)
+                    (when (re-search-forward "\\(ELISP_CI_ELPAISH\\|elpaish[[:space:]]*:[[:space:]]*true\\|include-elpaish[[:space:]]*:[[:space:]]*true\\|elpaish/snapshot\\)" nil t)
                       (setq configured t))))
                 yaml-files)
         (unless configured
@@ -618,6 +677,7 @@ and `builder-elisp-check-package'."
   (append
    (mapcar (lambda (msg) (list :message msg))
            (builder-elisp-check-ci-workflows root))
+   (builder-elisp-check-test-files root)
    (mapcan (lambda (src)
              (mapcar (lambda (msg) (list :file src :message msg))
                      (builder-elisp-lint-file src)))

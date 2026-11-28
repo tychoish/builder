@@ -164,6 +164,76 @@
         (should (equal (plist-get (car findings) :file) file))
         (should (string-match-p "exceeds" (builder-elisp--finding-text (car findings))))))))
 
+(ert-deftest builder-test/static-checks-subsequent-defun-docstring-lines ()
+  "`builder-elisp-check-docstrings' checks every docstring line, not just line 1."
+  (builder-tools-test--with-dir tmp
+    (let ((file (builder-tools-test--package
+                 tmp "demo"
+                 (format "(defun demo-fn ()\n  \"Short summary.\n%s\"\n  1)"
+                         (make-string 85 ?a)))))
+      (let ((findings (builder-elisp-check-docstrings file)))
+        (should (= (length findings) 1))
+        (should (string-match-p "line 2 exceeds 80" (car findings)))))))
+
+(ert-deftest builder-test/static-checks-test-helper-load-path ()
+  "`builder-elisp-check-test-files' flags missing load-path before test-helper."
+  (builder-tools-test--with-dir tmp
+    (builder-tools-test--package tmp "demo")
+    (builder-tools-test--write (expand-file-name "test/test-helper.el" tmp)
+                               "(provide 'test-helper)\n")
+    (builder-tools-test--write (expand-file-name "test/test-bad.el" tmp)
+                               "(require 'ert)\n(require 'test-helper)\n")
+    (builder-tools-test--write
+     (expand-file-name "test/test-good.el" tmp)
+     "(require 'ert)\n(add-to-list 'load-path (file-name-directory (or load-file-name buffer-file-name)))\n(require 'test-helper)\n")
+    (let ((findings (builder-elisp-check-test-files tmp)))
+      (should (= (length findings) 1))
+      (should (string-suffix-p "test-bad.el" (plist-get (car findings) :file)))
+      (should (string-match-p "test-helper" (plist-get (car findings) :message))))
+    ;; When CI explicitly passes load-paths containing test, no error is emitted.
+    (builder-tools-test--write
+     (expand-file-name ".github/workflows/ci.yml" tmp)
+     "steps:\n  - uses: tychoish/elisp-ci@main\n    with:\n      load-paths: \". test\"\n")
+    (should-not (builder-elisp-check-test-files tmp))))
+
+(ert-deftest builder-test/strict-compile-catches-free-vars-as-errors ()
+  "Strict compile mode enables `free-vars' and fails on warnings."
+  (builder-tools-test--with-dir tmp
+    (builder-tools-test--package
+     tmp "demo"
+     "(defun demo-fn () demo-declared-later)\n(defvar demo-declared-later nil)")
+    (let* ((builder-elisp-check-use-cache nil)
+           (res (builder-elisp-check-package tmp :tools '(compile) :strict t))
+           (findings (builder-tools-test--tools res "compile")))
+      (should (equal (plist-get res :status) "failed"))
+      (should (> (plist-get res :errors) 0))
+      (should (seq-some (lambda (f)
+                          (and (equal (plist-get f :severity) "error")
+                               (string-match-p "demo-declared-later"
+                                               (plist-get f :message))))
+                        findings)))))
+
+(ert-deftest builder-test/mcp-elisp-validate-combines-preflight-and-tests ()
+  "`elisp_validate' runs isolated strict preflight and ERT tests in one call."
+  (builder-tools-test--with-dir base
+    (let ((tmp (expand-file-name "demo/" base)))
+      (builder-tools-test--package tmp "demo" "(defun demo-fn () \"Return one.\" 1)")
+      (builder-tools-test--write
+       (expand-file-name "test/test-demo.el" tmp)
+       "(require 'ert)\n(require 'demo)\n(ert-deftest demo-test/ok () (should (= (demo-fn) 1)))\n")
+      (let ((ok-res (builder-mcp-call-tool 'elisp_validate (list :directory tmp))))
+        (should (equal (plist-get ok-res :status) "ok"))
+        (should (eq (plist-get ok-res :success) t))
+        (should (equal (plist-get (plist-get ok-res :tests) :passed) 1)))
+      ;; Break free-var order -> elisp_validate fails even though tests pass.
+      (builder-tools-test--package
+       tmp "demo"
+       "(defun demo-fn () \"Return one.\" (if demo-later 2 1))\n(defvar demo-later nil)")
+      (let ((bad-res (builder-mcp-call-tool 'elisp_validate (list :directory tmp))))
+        (should (equal (plist-get bad-res :status) "failed"))
+        (should (eq (plist-get bad-res :success) :json-false))
+        (should (> (plist-get (plist-get bad-res :preflight) :errors) 0))))))
+
 ;;;; builder-scaffold
 
 (ert-deftest builder-test/scaffold-ci-workflow-toggles-steps ()

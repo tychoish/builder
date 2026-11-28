@@ -35,6 +35,7 @@
 
 ;;; Code:
 
+(require 'bytecomp)
 (require 'cl-lib)
 (require 'seq)
 (require 'subr-x)
@@ -140,19 +141,38 @@ Return (FINDINGS . HIT-P)."
   "^\\(.+?\\):\\([0-9]+\\):\\([0-9]+\\): \\(Warning\\|Error\\): \\(.*\\)$"
   "Match a positioned diagnostic in the byte-compile log.")
 
-(defun builder-elisp-check--compile (file root)
+(defun builder-elisp-check--compile-load-path (root)
+  "Build `load-path' for compiling files under ROOT.
+Prepends ROOT's package directories and excludes installed ELPA copies of
+the same package so local edits are not shadowed."
+  (let* ((pkg-name (builder-elisp-package--name root))
+         (elpa-re (and pkg-name
+                       (format "/elpa/%s-[0-9]" (regexp-quote pkg-name))))
+         (filtered (if elpa-re
+                       (seq-remove (lambda (dir)
+                                     (and (stringp dir) (string-match-p elpa-re dir)))
+                                   load-path)
+                     load-path)))
+    (append (builder-elisp-package-directories root) (list root) filtered)))
+
+(defun builder-elisp-check--compile (file root &optional strict)
   "Return byte-compile findings for FILE, resolving requires against ROOT.
-The compiler writes to a temporary file that is deleted afterwards."
+The compiler writes to a temporary file that is deleted afterwards.
+When STRICT is non-nil, enable all byte-compiler warnings (including
+`free-vars' and `docstrings-wide') and report warnings as errors to
+match CI `fail-on-warning: true'."
   (let* ((tmp (make-temp-file "builder-check-" nil ".elc"))
          (log "*builder-check-compile-log*")
          (byte-compile-log-buffer log)
          (byte-compile-dest-file-function (lambda (_) tmp))
          (byte-compile-warnings
-          (if (memq 'docstrings-wide (bound-and-true-p byte-compile-warning-types))
-              (cons 'docstrings-wide builder-elisp-byte-compile-warnings)
-            builder-elisp-byte-compile-warnings))
+          (if strict
+              t
+            (if (memq 'docstrings-wide (bound-and-true-p byte-compile-warning-types))
+                (cons 'docstrings-wide builder-elisp-byte-compile-warnings)
+              builder-elisp-byte-compile-warnings)))
          (native-comp-jit-compilation nil)
-         (load-path (append (builder-elisp-package-directories root) (list root) load-path))
+         (load-path (builder-elisp-check--compile-load-path root))
          findings ok)
     (when (get-buffer log) (kill-buffer log))
     (unwind-protect
@@ -162,11 +182,12 @@ The compiler writes to a temporary file that is deleted afterwards."
             (with-current-buffer log
               (goto-char (point-min))
               (while (re-search-forward builder-elisp-check--compile-regexp nil t)
-                (push (builder-elisp-check--finding
-                       'compile file (string-to-number (match-string 2))
-                       (if (equal (match-string 4) "Error") "error" "warning")
-                       (match-string 5))
-                      findings))))
+                (let ((level (match-string-no-properties 4)))
+                  (push (builder-elisp-check--finding
+                         'compile file (string-to-number (match-string-no-properties 2))
+                         (if (or strict (equal level "Error")) "error" "warning")
+                         (match-string-no-properties 5))
+                        findings)))))
           (unless (or ok (seq-some #'builder-elisp-check--error-p findings))
             (push (builder-elisp-check--finding
                    'compile file 0 "error" "byte-compile-file failed")
@@ -235,10 +256,10 @@ relint reports (MESSAGE POS END-POS ...); POS is a buffer position."
     ('relint (unless (require 'relint nil t) "relint not installed"))
     (_ nil)))
 
-(defun builder-elisp-check--file-findings (file root main tools)
+(defun builder-elisp-check--file-findings (file root main tools &optional strict)
   "Return (FINDINGS . HITS) for FILE under ROOT, running TOOLS.
 MAIN is the package's main file.  Compile findings are cached against
-every source file in ROOT; the rest against FILE alone."
+every source file in ROOT and STRICT; the rest against FILE alone."
   (let ((stamp (builder-elisp-check--stamp file))
         (hits 0)
         findings
@@ -271,10 +292,10 @@ every source file in ROOT; the rest against FILE alone."
                        (pcase tool
                          ('compile
                           (let ((r (builder-elisp-check--cached
-                                    (list 'compile file)
+                                    (list 'compile file strict)
                                     (mapcar #'builder-elisp-check--stamp
                                             (builder-elisp-check--sources root))
-                                    (lambda () (builder-elisp-check--compile file root)))))
+                                    (lambda () (builder-elisp-check--compile file root strict)))))
                             (when (cdr r) (cl-incf hits))
                             (car r)))
                          ('checkdoc (buffer-run 'checkdoc (lambda () (builder-elisp-check--checkdoc file))))
@@ -288,12 +309,14 @@ every source file in ROOT; the rest against FILE alone."
 ;;;; Entry point
 
 ;;;###autoload
-(cl-defun builder-elisp-check-package (&optional root &key files tools)
+(cl-defun builder-elisp-check-package (&optional root &key files tools strict)
   "Check the Elisp package at ROOT and return structured findings.
 ROOT defaults to `default-directory'.  FILES overrides the discovered
 source list (absolute or relative to ROOT).  TOOLS is a list of symbols
-from `builder-elisp-check-tools' (default all).  Tools that are not
-installed are listed in :skipped rather than failing the run.
+from `builder-elisp-check-tools' (default all).  When STRICT is non-nil,
+byte-compile runs with all warnings (including `free-vars' and
+`docstrings-wide') treated as errors.  Tools that are not installed are
+listed in :skipped rather than failing the run.
 
 Returns a plist: :status (\"ok\" or \"failed\"), :root, :files, :errors,
 :warnings, :findings (vector of plists with :tool :file :line :severity
@@ -315,7 +338,7 @@ the cache) and :elapsed_ms.  Only errors fail the run."
          (hits 0)
          findings)
     (dolist (file files)
-      (pcase-let ((`(,found . ,n) (builder-elisp-check--file-findings file root main active)))
+      (pcase-let ((`(,found . ,n) (builder-elisp-check--file-findings file root main active strict)))
         (setq findings (append findings found))
         (cl-incf hits n)))
     (when (memq 'static active)
@@ -323,7 +346,8 @@ the cache) and :elapsed_ms.  Only errors fail the run."
         (setq findings
               (append findings
                       (list (builder-elisp-check--finding
-                             'static root 0 "error" (plist-get finding :message)))))))
+                             'static (or (plist-get finding :file) root) 0 "error"
+                             (plist-get finding :message)))))))
     (let ((errors (seq-count #'builder-elisp-check--error-p findings)))
       (list :status (if (zerop errors) "ok" "failed")
             :root root
@@ -334,6 +358,22 @@ the cache) and :elapsed_ms.  Only errors fail the run."
             :skipped (vconcat (nreverse skipped))
             :cached hits
             :elapsed_ms (round (* 1000 (- (float-time) start)))))))
+
+(defun builder-elisp-check--ci-fail-on-warning-p (root)
+  "Return non-nil unless ROOT's CI workflow explicitly disables fail-on-warning."
+  (let ((workflow-dir (f-join root ".github" "workflows"))
+        (strict t))
+    (when (file-directory-p workflow-dir)
+      (seq-do (lambda (file)
+                (with-temp-buffer
+                  (insert-file-contents file)
+                  (when (re-search-forward
+                         "fail-on-warning[[:space:]]*:[[:space:]]*[\"']?\\(false\\|off\\|no\\|0\\)[\"']?"
+                         nil t)
+                    (setq strict nil))))
+              (f-entries workflow-dir
+                         (lambda (f) (member (file-name-extension f) '("yml" "yaml"))))))
+    strict))
 
 (provide 'builder-elisp-check)
 ;;; builder-elisp-check.el ends here

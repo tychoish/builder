@@ -33,6 +33,7 @@
 
 (defvar builder-elisp-check-use-cache)
 (declare-function builder-elisp-check-package "builder-elisp-check")
+(declare-function builder-elisp-check--ci-fail-on-warning-p "builder-elisp-check")
 (declare-function builder-scaffold-package "builder-scaffold")
 (declare-function builder-scaffold-ci "builder-scaffold")
 (declare-function builder-docs-validate "builder-docs")
@@ -352,7 +353,7 @@ JSON false arrives as `:json-false'."
     dir))
 
 (mcpkit-register-tool 'elisp_preflight 'builder
-  :description "Lint an Elisp package in one in-process call: check-parens, byte-compile, checkdoc, package-lint and relint (when installed), plus builder static checks. Returns structured findings (file, line, severity, message, tool); line 0 means unknown. Only errors fail the run; tools not installed are listed under skipped. Results are cached per file, so re-running after an edit is fast (`cached' counts answered checks; pass cache=false to force). isolated=true runs it in a fresh subprocess instead (slower, immune to this session's state)."
+  :description "Lint an Elisp package in one in-process call: check-parens, byte-compile, checkdoc, package-lint and relint (when installed), plus builder static checks. Returns structured findings (file, line, severity, message, tool); line 0 means unknown. Only errors fail the run; tools not installed are listed under skipped. Results are cached per file, so re-running after an edit is fast (`cached' counts answered checks; pass cache=false to force). isolated=true runs it in a fresh subprocess instead (slower, immune to this session's state). strict=true enables all byte-compiler warnings (including free-vars and docstrings-wide) and fails on warnings to match CI."
   :input-schema '(:type "object"
                   :properties (:directory (:type "string" :description "Package root (defaults to the daemon's default-directory)")
                                :files (:type "array" :items (:type "string")
@@ -362,19 +363,57 @@ JSON false arrives as `:json-false'."
                                                :enum ["parens" "compile" "checkdoc" "package-lint" "relint" "static"])
                                        :description "Subset of checks to run (default all)")
                                :cache (:type "boolean" :description "Reuse findings for unchanged files (default true)")
-                               :isolated (:type "boolean" :description "Run in a fresh emacs subprocess (default false)"))
+                               :isolated (:type "boolean" :description "Run in a fresh emacs subprocess (default false)")
+                               :strict (:type "boolean" :description "Treat all byte-compile warnings including free-vars and docstrings-wide as errors (default false)"))
                   :required [])
   (require 'builder-elisp-check)
   (let ((dir (builder-mcp--directory args))
         (files (builder-mcp--list (plist-get args :files)))
-        (tools (mapcar #'intern (builder-mcp--list (plist-get args :tools)))))
+        (tools (mapcar #'intern (builder-mcp--list (plist-get args :tools))))
+        (strict (builder-mcp--flag args :strict nil)))
     (if (builder-mcp--flag args :isolated nil)
         (builder-emacs-conf--fast-batch-eval
          `(progn (require 'builder-elisp-check)
                  (let ((builder-elisp-check-use-cache nil))
-                   (builder-elisp-check-package ,dir :files ',files :tools ',tools))))
+                   (builder-elisp-check-package ,dir :files ',files :tools ',tools :strict ,strict))))
       (let ((builder-elisp-check-use-cache (builder-mcp--flag args :cache t)))
-        (builder-elisp-check-package dir :files files :tools tools)))))
+        (builder-elisp-check-package dir :files files :tools tools :strict strict)))))
+
+(mcpkit-register-tool 'elisp_validate 'builder
+  :description "Pre-commit CI validation gate for an Elisp package or Emacs config in one call: runs isolated strict preflight (check-parens, byte-compile with free-vars/docstrings-wide matching CI fail-on-warning, and static checks including all-line docstring widths and test-file load-path hygiene) plus isolated ERT tests. Returns structured status, preflight findings, and test counts/failures."
+  :input-schema '(:type "object"
+                  :properties (:directory (:type "string" :description "Package or Emacs config root (defaults to the daemon's default-directory)")
+                               :tests (:type "boolean" :description "Also run isolated ERT tests (default true)")
+                               :selector (:type "string" :description "Optional ERT test-name regexp to narrow tests")
+                               :strict (:type "boolean" :description "Override CI fail-on-warning detection (defaults to CI workflow setting, or true)"))
+                  :required [])
+  (require 'builder-elisp-check)
+  (let* ((start (float-time))
+         (dir (file-name-as-directory (expand-file-name (builder-mcp--directory args))))
+         (run-tests (builder-mcp--flag args :tests t))
+         (strict (if (plist-member args :strict)
+                     (builder-mcp--flag args :strict t)
+                   (builder-elisp-check--ci-fail-on-warning-p dir)))
+         (preflight (builder-emacs-conf--fast-batch-eval
+                     `(progn (require 'builder-elisp-check)
+                             (let ((builder-elisp-check-use-cache nil))
+                               (builder-elisp-check-package ,dir
+                                                            :tools '(parens compile static)
+                                                            :strict ,strict)))))
+         (tests (when run-tests
+                  (builder-emacs-conf-package-test-report
+                   dir :selector (plist-get args :selector))))
+         (preflight-ok (equal (plist-get preflight :status) "ok"))
+         (tests-ok (or (not run-tests)
+                       (equal (plist-get tests :status) "ok")))
+         (ok (and preflight-ok tests-ok)))
+    (list :status (if ok "ok" "failed")
+          :success (if ok t :json-false)
+          :root dir
+          :strict (if strict t :json-false)
+          :preflight preflight
+          :tests tests
+          :elapsed_ms (round (* 1000 (- (float-time) start))))))
 
 (mcpkit-register-tool 'builder_package_build 'builder
   :description "Build an installable .tar for an Elisp package into build/packages/ (from git HEAD; uncommitted changes are not included), or clean build artifacts (build/, .cache/, *.elc). action is build (default), clean or rebuild."

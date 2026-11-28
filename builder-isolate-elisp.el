@@ -30,6 +30,7 @@
 (declare-function comp-el-to-eln-filename "comp-run" (filename &optional base-dir))
 (declare-function sprite-name "sprite-daemon")
 (defvar byte-compile-warnings)
+(defvar server-auth-dir)
 (defvar treesit-auto-install-grammar)
 (declare-function sprite-get-or-create-next "sprite-daemon")
 (declare-function sprite-direct-open "sprite-direct")
@@ -338,39 +339,71 @@ file; if the child never wrote one, return (:status \"error\" :error OUTPUT)."
                 (format "%s" (type-of result)))))
     (if (> (length text) 400) (concat (substring text 0 400) "...") text)))
 
+(defun builder-emacs-conf--config-root-p (root)
+  "Return non-nil if ROOT is an Emacs configuration directory with tests."
+  (and (file-exists-p (f-join root "init.el"))
+       (file-directory-p (f-join root "test"))))
+
 (defun builder-emacs-conf--do-package-test-report (root selector prefix glob)
-  "Run ERT tests for the elisp package at ROOT and return a result plist.
+  "Run ERT tests for the elisp package or Emacs config at ROOT.
 Loads the package as `builder-emacs-conf--do-elisp-package-test-check'
-does, then runs only the tests those files defined, narrowed by SELECTOR
-\(a regexp), PREFIX (a name prefix) and GLOB (a wildcard pattern) when
-non-nil.  Returns :status, :total, :passed, :failed, :skipped and
+does (or `early-init.el' + `init.el' + `test/test-*.el' for an Emacs
+config), then runs only the tests those files defined, narrowed by
+SELECTOR (a regexp), PREFIX (a name prefix) and GLOB (a wildcard pattern)
+when non-nil.  Returns :status, :total, :passed, :failed, :skipped and
 :failing (a vector of plists with :name and :condition).  Never signals."
   ;; `ert-run-tests' must run outside any `condition-case': before Emacs 30
   ;; ERT detects failures through the debugger, which an enclosing handler
   ;; for `error' would pre-empt, turning a failing test into an escaped signal.
-  (let ((tests (condition-case err
-                   (progn
-                     (require 'ert)
-                     (pcase-let ((`(,root ,_name ,main-file) (builder-elisp-package--resolve root 'error)))
-                       (builder-elisp-package--require-deps (builder-elisp-package--read-deps root))
-                       (let* ((test-dir (f-join root "test"))
-                              (load-path (append (seq-filter #'identity
-                                                             (list root (and (file-directory-p test-dir) test-dir)))
-                                                 load-path))
-                              (known-before (ert-select-tests t t))
-                              (glob-re (and glob (wildcard-to-regexp glob))))
-                         (load main-file nil t)
-                         (seq-do (lambda (it) (unless (f-equal-p it main-file) (load it nil t)))
-                                 (builder-elisp-package--source-files root))
-                         (seq-do (lambda (it) (load it nil t)) (builder-elisp-package--test-files root))
-                         (seq-filter
-                          (lambda (test)
-                            (let ((name (symbol-name (ert-test-name test))))
-                              (and (or (null selector) (string-match-p selector name))
-                                   (or (null prefix) (string-prefix-p prefix name))
-                                   (or (null glob-re) (string-match-p glob-re name)))))
-                          (seq-difference (ert-select-tests t t) known-before)))))
-                 (error (error-message-string err)))))
+  (let* ((test-dir (f-join root "test"))
+         (pkg-name (builder-elisp-package--name root))
+         (elpa-re (and pkg-name
+                       (format "/elpa/%s-[0-9]" (regexp-quote pkg-name))))
+         (base-load-path (if elpa-re
+                             (seq-remove (lambda (dir)
+                                           (and (stringp dir) (string-match-p elpa-re dir)))
+                                         load-path)
+                           load-path))
+         (load-path (append (seq-filter #'file-directory-p
+                                        (list root
+                                              (f-join root "lisp")
+                                              test-dir))
+                            base-load-path))
+         (tests (condition-case err
+                    (progn
+                      (require 'ert)
+                      (let ((known-before (ert-select-tests t t))
+                            (glob-re (and glob (wildcard-to-regexp glob))))
+                        (if (and (not (builder-elisp-package-p root))
+                                 (builder-emacs-conf--config-root-p root))
+                            (let* ((user-emacs-directory (file-name-as-directory (expand-file-name root)))
+                                   (early-init (f-join user-emacs-directory "early-init.el"))
+                                   (init-file (f-join user-emacs-directory "init.el")))
+                              (when (file-exists-p early-init)
+                                (load early-init nil t))
+                              (load init-file nil t)
+                              (seq-do (lambda (it) (load it nil t))
+                                      (sort (f-entries test-dir
+                                                       (lambda (f)
+                                                         (let ((n (file-name-nondirectory f)))
+                                                           (and (string-prefix-p "test-" n)
+                                                                (string-suffix-p ".el" n)
+                                                                (not (equal n "test-helper.el"))))))
+                                            #'string<)))
+                          (pcase-let ((`(,root ,_name ,main-file) (builder-elisp-package--resolve root 'error)))
+                            (builder-elisp-package--require-deps (builder-elisp-package--read-deps root))
+                            (load main-file nil t)
+                            (seq-do (lambda (it) (unless (f-equal-p it main-file) (load it nil t)))
+                                    (builder-elisp-package--source-files root))
+                            (seq-do (lambda (it) (load it nil t)) (builder-elisp-package--test-files root))))
+                        (seq-filter
+                         (lambda (test)
+                           (let ((name (symbol-name (ert-test-name test))))
+                             (and (or (null selector) (string-match-p selector name))
+                                  (or (null prefix) (string-prefix-p prefix name))
+                                  (or (null glob-re) (string-match-p glob-re name)))))
+                         (seq-difference (ert-select-tests t t) known-before))))
+                  (error (error-message-string err)))))
     (if (stringp tests)
         (list :status "error" :error tests)
       (let ((stats (ert-run-tests (cons 'member tests) #'ignore))
