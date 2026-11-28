@@ -248,10 +248,10 @@ name the way `*Compile-Log*' would be for an in-process compile; clears
 
 (defun builder-emacs-conf--builder-library-dir ()
   "Return directory containing `builder' if resolvable."
-  (when-let* ((lib (or (locate-library "builder")
+  (when-let* ((lib (or (and (featurep 'builder-isolate-elisp)
+                            (feature-file 'builder-isolate-elisp))
                        (and (featurep 'builder) (feature-file 'builder))
-                       (and (featurep 'builder-isolate-elisp)
-                            (feature-file 'builder-isolate-elisp)))))
+                       (locate-library "builder"))))
     (file-name-directory lib)))
 
 (defun builder-emacs-conf--emacs-program ()
@@ -313,12 +313,21 @@ is activated.  `builder-isolate-elisp' is loaded first, so FORM may call
 the `builder-emacs-conf--do-*' functions.  The value crosses via a scratch
 file; if the child never wrote one, return (:status \"error\" :error OUTPUT)."
   (let* ((result-file (make-temp-file "builder-fast-result-"))
-         (buf (generate-new-buffer " *builder-fast-batch*")))
+         (buf (generate-new-buffer " *builder-fast-batch*"))
+         (builder-dir (builder-emacs-conf--builder-library-dir))
+         (child-load-path
+          (if builder-dir
+              (cons builder-dir
+                    (seq-remove (lambda (dir)
+                                  (and (stringp dir)
+                                       (string-match-p "/elpa/builder-[0-9]" dir)))
+                                load-path))
+            load-path)))
     (unwind-protect
         (progn
           (call-process (builder-emacs-conf--emacs-program) nil buf nil
                         "--batch" "-Q"
-                        "--eval" (format "(setq load-path '%S)" load-path)
+                        "--eval" (format "(setq load-path '%S)" child-load-path)
                         "--eval" "(require 'builder-isolate-elisp)"
                         "--eval" (format "(with-temp-file %S (prin1 %S (current-buffer)))"
                                          result-file form))
