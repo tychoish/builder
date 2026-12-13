@@ -71,5 +71,23 @@
              (lambda (feature &rest _) (unless (eq feature 'elpaish-ops) feature))))
     (should-error (builder-elpaish--require-ops) :type 'user-error)))
 
+(ert-deftest builder-elpaish-test-rebuild-accepts-custom-streams ()
+  "`elpaish_rebuild' schema allows custom streams such as `eaf' and forwards them."
+  (skip-unless builder-elpaish-service)
+  (let* ((tool (map-elt (mcpkit-service-tools (mcpkit-get-service 'elpaish))
+                        "elpaish_rebuild"))
+         (schema (mcpkit-tool-input-schema tool))
+         (stream-prop (plist-get (plist-get schema :properties) :stream))
+         (captured-stream nil))
+    (should-not (plist-get stream-prop :enum))
+    (cl-letf (((symbol-function 'builder-elpaish--require-ops) #'ignore)
+              ((symbol-function 'elpaish-ops-rebuild)
+               (lambda (&rest args)
+                 (setq captured-stream (plist-get args :stream))
+                 (list :status "ok" :stream (symbol-name captured-stream)))))
+      (let ((res (builder-elpaish-test--call 'elpaish_rebuild '(:stream "eaf"))))
+        (should (eq captured-stream 'eaf))
+        (should (equal (plist-get res :stream) "eaf"))))))
+
 (provide 'test-builder-elpaish)
 ;;; test-builder-elpaish.el ends here

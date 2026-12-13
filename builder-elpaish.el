@@ -84,8 +84,8 @@
     :description "Rebuild ELPAish package archives locally (archive-contents, checksums, signatures). Rebuilds one package, only the packages behind git HEAD, or everything when neither package nor behind_only is given."
     :input-schema '(:type "object"
                     :properties (:package (:type "string" :description "Package to rebuild; omit or \"all\" for every package")
-                                 :stream (:type "string" :enum ["snapshot" "stable" "staging" "all"]
-                                          :description "Release stream (default snapshot)")
+                                 :stream (:type "string"
+                                          :description "Release stream (e.g. snapshot, stable, staging, eaf, or all; default snapshot)")
                                  :behind_only (:type "boolean"
                                                :description "Rebuild only packages that have commits ahead of the archive"))
                     :required [])
