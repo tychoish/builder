@@ -178,9 +178,11 @@ service, ELPAish itself stays optional and is loaded on first call):
 - =elpaish_status=: per-recipe commit delta against the last build; local only,
   never clones or fetches.
 - =elpaish_rebuild=: rebuild archives for one package, those behind HEAD, or all.
-- =elpaish_upgrade=: upgrade named or all installed packages.
 - =elpaish_workflow_dispatch=: dispatch the ELPAish repository's workflow.
 - =elpaish_recipe=: format an =elpaish-register-package= form.
+
+Client package upgrades moved to =arch-mcp= (=arch_elpa_upgrade=); =elpaish_upgrade=
+redirects there through =mcpkit-tool-aliases=.
 
 Worktrees named =<repo>/.wt/<topic>= are recognized as the package =<repo>=.
 

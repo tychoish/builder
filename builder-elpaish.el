@@ -13,9 +13,11 @@
 ;;
 ;; - `elpaish_status': per-recipe commit delta against the last build.
 ;; - `elpaish_rebuild': rebuild archives (one, all, or only those behind).
-;; - `elpaish_upgrade': upgrade installed packages (one, several or all).
 ;; - `elpaish_workflow_dispatch': dispatch the repository's GitHub workflow.
 ;; - `elpaish_recipe': format an `elpaish-register-package' form.
+;;
+;; Legacy calls to `elpaish_upgrade' are redirected via `mcpkit-tool-aliases'
+;; to `arch__arch_elpa_upgrade' (hosted by `arch-mcp').
 ;;
 ;; ELPAish is an optional dependency: nothing here loads it until a tool is
 ;; called, and the tools register only when `elpaish-ops' is installed.
@@ -31,7 +33,6 @@
 
 (declare-function elpaish-ops-status "elpaish-ops")
 (declare-function elpaish-ops-rebuild "elpaish-ops")
-(declare-function elpaish-ops-upgrade "elpaish-ops")
 (declare-function elpaish-ops-workflow-run "elpaish-ops")
 (declare-function elpaish-ops-recipe-snippet "elpaish-ops")
 
@@ -62,7 +63,10 @@
         (or (mcpkit-get-service 'elpaish)
             (mcpkit-define-service 'elpaish
               :port builder-elpaish-port
-              :description "ELPAish status, rebuild and package upgrade tools")))
+              :description "ELPAish status, rebuild and recipe tools")))
+
+  (when (fboundp 'mcpkit-register-tool-alias)
+    (mcpkit-register-tool-alias "elpaish_upgrade" "arch__arch_elpa_upgrade"))
 
   (mcpkit-register-tool 'elpaish_status 'elpaish
     :description "Report, per registered ELPAish recipe, how many commits its git HEAD is ahead of the last build (delta, behind). Local only: never clones or fetches, so a recipe without a checkout is reported as uncloned. Use behind_only to list just the packages needing a rebuild."
@@ -89,26 +93,6 @@
     (elpaish-ops-rebuild :package (plist-get args :package)
                          :stream (intern (or (plist-get args :stream) "snapshot"))
                          :behind-only (builder-elpaish--true args :behind_only)))
-
-  (mcpkit-register-tool 'elpaish_upgrade 'elpaish
-    :description "Upgrade installed Emacs packages. Name them in packages, or set all to upgrade everything with a newer archive version; archives are refreshed at most once and only packages with newer versions are touched. reinstall forces a reinstall of the named packages. async hands the work to a background pool and returns immediately."
-    :input-schema '(:type "object"
-                    :properties (:packages (:type "array" :items (:type "string")
-                                            :description "Packages to upgrade")
-                                 :all (:type "boolean" :description "Upgrade every upgradable package (default when packages is omitted)")
-                                 :refresh (:type "boolean" :description "Refresh package archives first")
-                                 :reinstall (:type "boolean" :description "Reinstall the named packages even if current")
-                                 :async (:type "boolean" :description "Run in a background worker pool and return immediately")
-                                 :pool_size (:type "integer" :description "Worker pool size for async (default 4)"))
-                    :required [])
-    (builder-elpaish--require-ops)
-    (let ((packages (builder-elpaish--list (plist-get args :packages))))
-      (elpaish-ops-upgrade :packages packages
-                           :all (or (builder-elpaish--true args :all) (null packages))
-                           :refresh (builder-elpaish--true args :refresh)
-                           :reinstall (builder-elpaish--true args :reinstall)
-                           :async (builder-elpaish--true args :async)
-                           :pool-size (plist-get args :pool_size))))
 
   (mcpkit-register-tool 'elpaish_workflow_dispatch 'elpaish
     :description "Dispatch a GitHub Actions workflow of the ELPAish repository (default pages.yml on elpaish-github-repo-slug), via magit-dash or the gh CLI."
