@@ -100,7 +100,6 @@ The value is used for `checkdoc-spellcheck-documentation-flag'."
     clix
     cmdr
     code-review
-    daemons-dash
     dbx
     denote-convert
     denote-dash
