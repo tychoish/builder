@@ -539,5 +539,14 @@ JSON false arrives as `:json-false'."
 
 (require 'builder-elpaish nil t)
 
+;;;###autoload
+(defun builder-mcp-provider ()
+  "Register and return the builder MCP service name."
+  (unless (mcpkit-get-service 'builder)
+    (mcpkit-register-service builder-mcp-service))
+  '(builder))
+
+;;;###autoload (add-hook 'mcpkit-provider-functions #'builder-mcp-provider)
+
 (provide 'builder-mcp)
 ;;; builder-mcp.el ends here

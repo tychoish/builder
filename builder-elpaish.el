@@ -142,5 +142,15 @@ otherwise fall back to `builder-elpaish-port'."
       (mcpkit-start-service 'elpaish)
     (mcpkit-start-service 'elpaish :port (or port builder-elpaish-port))))
 
+;;;###autoload
+(defun builder-elpaish-provider ()
+  "Return the ELPAish service name when that integration is available."
+  (when builder-elpaish-service
+    (unless (mcpkit-get-service 'elpaish)
+      (mcpkit-register-service builder-elpaish-service))
+    '(elpaish)))
+
+;;;###autoload (add-hook 'mcpkit-provider-functions #'builder-elpaish-provider)
+
 (provide 'builder-elpaish)
 ;;; builder-elpaish.el ends here

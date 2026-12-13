@@ -12,6 +12,15 @@
 (require 'map)
 (require 'builder-elpaish)
 
+(ert-deftest builder-elpaish-test-provider-optional ()
+  "The optional provider contributes only an available service."
+  (let ((builder-elpaish-service nil))
+    (should-not (builder-elpaish-provider)))
+  (when builder-elpaish-service
+    (let ((mcpkit-registry nil))
+      (should (equal (builder-elpaish-provider) '(elpaish)))
+      (should (mcpkit-get-service 'elpaish)))))
+
 (declare-function mcpkit-get-service "mcpkit")
 (declare-function mcpkit-service-tools "mcpkit")
 (declare-function mcpkit-tool-handler "mcpkit")

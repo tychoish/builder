@@ -14,6 +14,13 @@
 (require 'subr-x)
 
 (require 'builder)
+
+(ert-deftest builder-test-mcp-provider ()
+  "The builder provider contributes its service."
+  (let ((mcpkit-registry nil))
+    (should (equal (builder-mcp-provider) '(builder)))
+    (should (mcpkit-get-service 'builder))))
+
 (require 'sprite)
 (require 'sprite-daemon)
 (require 'sprite-direct)
