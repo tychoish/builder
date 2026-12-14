@@ -1677,5 +1677,30 @@ or a resolved-but-unsuccessful result alike."
         (kill-buffer buf))
       (delete-directory temp-dir t))))
 
+(ert-deftest builder-test/get-candidates-requires-builder-tasks ()
+  "`builder--get-candidates' loads `builder-tasks' before running generators."
+  (with-temp-buffer
+    (let* ((events nil)
+           (builder--cache-bypass nil)
+           (builder-candidate-functions
+            (list (lambda (&rest _) (push 'generator events))))
+           (orig-require (symbol-function 'require)))
+      (cl-letf (((symbol-function 'require)
+                 (lambda (feature &rest args)
+                   (push (list 'require feature) events)
+                   (apply orig-require feature args)))
+                ((symbol-function 'approximate-project-root)
+                 (lambda () default-directory))
+                ((symbol-function 'approximate-project-buffers)
+                 (lambda () nil))
+                ((symbol-function 'annotated-completing-read--directory-parents)
+                 (lambda (dir _root) (list dir))))
+        (builder--get-candidates default-directory)
+        (should (equal (nreverse events)
+                       '((require builder-tasks) generator)))
+        (setq events nil)
+        (builder--get-candidates default-directory)
+        (should (null events))))))
+
 (provide 'test-builder)
 ;;; test-builder.el ends here

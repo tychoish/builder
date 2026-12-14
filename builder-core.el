@@ -578,6 +578,7 @@ used to narrow the candidates."
 
   (unless (or builder--cache-bypass
 	      builder--cached-candidates)
+    (require 'builder-tasks)
     (let* ((project-root-directory (approximate-project-root))
 	   (project-name (file-name-nondirectory project-root-directory))
 	   (default-directory (or directory default-directory))
