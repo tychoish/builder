@@ -149,7 +149,6 @@ The value is used for `checkdoc-spellcheck-documentation-flag'."
 (define-minor-mode builder-elisp-mode
   "Buffer-local mode managing Elisp development settings.
 This covers byte-compile warnings, checkdoc, and ERT settings."
-  :lighter " b-elisp"
   :keymap builder-elisp-mode-map
   :group 'builder-elisp
   (if builder-elisp-mode

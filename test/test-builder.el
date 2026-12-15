@@ -1214,6 +1214,7 @@ or a resolved-but-unsuccessful result alike."
     (emacs-lisp-mode)
     (builder-elisp-mode 1)
     (should (bound-and-true-p builder-elisp-mode))
+    (should-not (cadr (assq 'builder-elisp-mode minor-mode-alist)))
     (should (equal byte-compile-warnings builder-elisp-byte-compile-warnings))
     (should (eq checkdoc-force-docstrings-flag nil))
     (should (eq checkdoc-spellcheck-documentation-flag t))
