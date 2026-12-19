@@ -497,22 +497,51 @@ displaying that buffer on failure."
                              (cons (symbol-name feature) file))))
                (seq-sort-by #'car #'string<)))
 
-(defun builder-emacs-conf--startup-profile-report (messages)
-  "Format startup timings found in the *Messages* text MESSAGES.
-Lists the \"[emacs]\" summary lines, then the 15 slowest \"[op]\" timings
-\(emitted when Emacs starts with `--with-slow-op-timing')."
+(defun builder-emacs-conf--startup-profile-summary-from-events (events)
+  "Extract summary lines and (DURATION . LABEL) pairs from `logx' EVENTS."
   (let (summary ops)
-    (seq-do (lambda (line)
-              (cond
-               ((string-match "\\`\\[emacs\\]: <[^>]*> \\(.*\\)\\'" line)
-                (push (match-string 1 line) summary))
-               ((string-match "\\`\\[op\\]: \\(.*\\): \\([0-9.]+\\)s\\'" line)
-                (push (cons (string-to-number (match-string 2 line))
-                            (match-string 1 line))
-                      ops))))
-            (split-string messages "\n" t))
+    (seq-do
+     (lambda (ev)
+       (let* ((data (plist-get ev :data))
+              (cause (plist-get data :cause))
+              (dur (plist-get data :duration_s)))
+         (when (member cause '(startup-complete "startup-complete"))
+           (when-let* ((init-s (plist-get data :init_s)))
+             (push (format "init time %.6f" init-s) summary))
+           (when-let* ((user-s (plist-get data :user_s)))
+             (push (format "user time %.6f" user-s) summary))
+           (when-let* ((wall-s (plist-get data :wall_s)))
+             (push (format "wall time %.6f" wall-s) summary)))
+         (when (numberp dur)
+           (let ((label (format "<%s> %s"
+                                (plist-get ev :cat)
+                                (or (plist-get data :op) (plist-get ev :msg) "op"))))
+             (push (cons dur label) ops)))))
+     events)
+    (cons (nreverse summary) (nreverse ops))))
+
+(defun builder-emacs-conf--startup-profile-report (source)
+  "Format startup timings from `logx' payload or *Messages* text SOURCE.
+SOURCE may be a messages string or a plist `(:events EVENTS :messages TEXT)'.
+Lists the init/user/wall summary lines, then the 15 slowest operations."
+  (let* ((events (and (listp source) (plist-get source :events)))
+         (messages (if (stringp source) source (plist-get source :messages)))
+         (parsed (builder-emacs-conf--startup-profile-summary-from-events events))
+         (summary (car parsed))
+         (ops (cdr parsed)))
+    (when (stringp messages)
+      (seq-do (lambda (line)
+                (cond
+                 ((string-match "\\`\\[emacs\\]: <[^>]*> \\(.*\\)\\'" line)
+                  (push (match-string 1 line) summary))
+                 ((string-match "\\`\\[op\\]: \\(.*\\): \\([0-9.]+\\)s\\'" line)
+                  (push (cons (string-to-number (match-string 2 line))
+                              (match-string 1 line))
+                        ops))))
+              (split-string messages "\n" t))
+      (setq summary (nreverse summary)))
     (concat "== init / user / wall ==\n"
-            (string-join (nreverse summary) "\n")
+            (string-join summary "\n")
             "\n\n== slowest operations (seconds) ==\n"
             (string-join
              (seq-map (lambda (op) (format "%.6f  %s" (car op) (cdr op)))
@@ -529,10 +558,11 @@ Lists the \"[emacs]\" summary lines, then the 15 slowest \"[op]\" timings
 
 (cl-defun builder-emacs-conf-startup-profile (&key (wait builder-startup-profile-wait) callback)
   "Profile startup in a throwaway daemon without blocking Emacs.
-Starts `emacs --fg-daemon' under its own `--id' and `--with-slow-op-timing',
-waits WAIT seconds, reads its *Messages*, and shuts it down through its own
-server file.  The report lands in `builder-emacs-conf--startup-profile-buffer'
-and is passed to CALLBACK.  Never touches the running daemon."
+Starts `emacs --fg-daemon' under its own `--id' and `--with-init-timing',
+waits WAIT seconds, reads its `logx' events and *Messages*, and shuts it down
+through its own server file.  The report lands in
+`builder-emacs-conf--startup-profile-buffer' and is passed to CALLBACK.
+Never touches the running daemon."
   (interactive)
   (require 'server)
   (let* ((id (format "startup-profile-%d" (random 1000000)))
@@ -542,7 +572,7 @@ and is passed to CALLBACK.  Never touches the running daemon."
     (builder-emacs-conf--report-log buffer-name (format "profiling startup (%s), ~%ss...\n" id wait))
     (make-process :name id :noquery t :buffer nil
                   :command (list (builder-emacs-conf--emacs-program)
-                                 (concat "--fg-daemon=" id) "--id" id "--with-slow-op-timing"))
+                                 (concat "--fg-daemon=" id) "--id" id "--with-init-timing"))
     (run-with-timer
      wait nil
      (lambda ()
@@ -550,7 +580,7 @@ and is passed to CALLBACK.  Never touches the running daemon."
          (make-process
           :name "startup-profile-collect" :noquery t :buffer output
           :command (list "emacsclient" "-f" server-file "--timeout" "10" "--eval"
-                         "(with-current-buffer \"*Messages*\" (buffer-string))")
+                         "(progn (require 'logx) (list :events (seq-filter (lambda (ev) (memq (plist-get ev :cat) '(init sprite))) (logx--ring-to-list)) :messages (with-current-buffer \"*Messages*\" (buffer-string))))")
           :sentinel
           (lambda (proc _event)
             (when (memq (process-status proc) '(exit signal))
@@ -564,7 +594,8 @@ and is passed to CALLBACK.  Never touches the running daemon."
                                             (delete-file server-file))))
                 (builder-emacs-conf--startup-profile-finish
                  buffer-name
-                 (if (string-prefix-p "\"" text)
+                 (if (or (string-prefix-p "(" text)
+                         (string-prefix-p "\"" text))
                      (builder-emacs-conf--startup-profile-report (read text))
                    (format "no messages from probe daemon:\n%s" text))
                  callback))))))))

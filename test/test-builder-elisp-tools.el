@@ -489,6 +489,21 @@
                (string-match "\\[startup\\] fast" report)))
     (should-not (string-match-p "unrelated" report))))
 
+(ert-deftest builder-startup-profile-report-logx-events-test ()
+  "The report formats structured `logx' startup summary and timed op events."
+  (require 'builder-isolate-elisp)
+  (let ((report (builder-emacs-conf--startup-profile-report
+                 (list :events
+                       '((:cat sprite :msg "[startup] fast in 1.00ms" :data (:op fast :duration_s 0.001))
+                         (:cat init :msg "<init> [site] all in 80.00ms" :data (:phase all :duration_s 0.080))
+                         (:cat sprite :msg "<probe> startup init=0.030s wall=0.110s"
+                          :data (:cause startup-complete :init_s 0.030 :user_s 0.090 :wall_s 0.110)))
+                       :messages ""))))
+    (should (string-match-p "init time 0.030000" report))
+    (should (string-match-p "wall time 0.110000" report))
+    (should (< (string-match "<init> <init> \\[site\\] all" report)
+               (string-match "<sprite> fast" report)))))
+
 (ert-deftest builder-feature-file-table-test ()
   "Each entry maps a loaded feature's name to its providing file."
   (require 'builder-isolate-elisp)
