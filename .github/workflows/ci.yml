@@ -52,7 +52,10 @@ jobs:
       - name: Run Tests
         run: |
           emacs --batch \
-            -L . -L .test-deps/agent-shell-workflow \
-            --eval '(progn (require (quote package)) (package-initialize))' \
+            --eval '(progn
+              (require (quote package))
+              (package-initialize)
+              (push (expand-file-name ".test-deps/agent-shell-workflow") load-path)
+              (push default-directory load-path))' \
             $(find test -name "test-*.el" -exec echo -l {} \;) \
             -f ert-run-tests-batch-and-exit
