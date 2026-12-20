@@ -236,11 +236,12 @@ Paths are resolved by `builder-elisp-package-path-resolvers'.
 NAME is passed through to the resolvers."
   (seq-filter #'file-directory-p (builder-elisp-package-resolve-paths root name)))
 
-(defun builder-elisp-package--main-file (root)
-  "Return the absolute path to the main .el file under ROOT, or nil.
-Resolves candidate paths via `builder-elisp-package-path-resolvers'."
+(defun builder-elisp-package--locate-file (root suffix)
+  "Return the path to the package file matching SUFFIX under ROOT, or nil.
+Computes the package name for ROOT, appends SUFFIX, and resolves
+candidate paths via `builder-elisp-package-path-resolvers'."
   (let* ((name (builder-elisp-package--name root))
-         (target (concat name ".el")))
+         (target (concat name suffix)))
     (seq-some (lambda (path)
                 (cond
                  ((file-regular-p path)
@@ -251,6 +252,11 @@ Resolves candidate paths via `builder-elisp-package-path-resolvers'."
                     (when (file-regular-p candidate)
                       candidate)))))
               (builder-elisp-package-resolve-paths root name))))
+
+(defun builder-elisp-package--main-file (root)
+  "Return the absolute path to the main .el file under ROOT, or nil.
+Resolves candidate paths via `builder-elisp-package-path-resolvers'."
+  (builder-elisp-package--locate-file root ".el"))
 
 (defun builder-elisp-package--resolve (&optional root require-main)
   "Resolve package metadata for ROOT (defaults to `approximate-project-root').
@@ -273,18 +279,7 @@ ROOT defaults to `approximate-project-root'."
 (defun builder-elisp-package--pkg-file (root)
   "Return absolute path to <NAME>-pkg.el under ROOT, or nil if absent.
 Resolves candidate paths via `builder-elisp-package-path-resolvers'."
-  (let* ((name (builder-elisp-package--name root))
-         (target (concat name "-pkg.el")))
-    (seq-some (lambda (path)
-                (cond
-                 ((file-regular-p path)
-                  (when (string-equal (file-name-nondirectory path) target)
-                    path))
-                 ((file-directory-p path)
-                  (let ((candidate (f-join path target)))
-                    (when (file-regular-p candidate)
-                      candidate)))))
-              (builder-elisp-package-resolve-paths root name))))
+  (builder-elisp-package--locate-file root "-pkg.el"))
 
 (defun builder-elisp-package--source-files (root)
   "Return the list of top-level .el source files under ROOT.
@@ -975,6 +970,18 @@ comparable with `package-alist' keys."
       (seq-remove (lambda (it) (memq it builder-package-installed-exclude)))
       seq-uniq)))
 
+(defun builder-package--walk-use-package-form (form)
+  "Return a list of package symbols declared via `use-package' in FORM.
+Recurses into top-level `progn' and similar wrapper forms."
+  (when (consp form)
+    (cond
+     ((and (eq (car form) 'use-package) (symbolp (cadr form)))
+      (list (cadr form)))
+     ((memq (car form) '(progn prog1 prog2 eval-and-compile
+                              eval-when-compile with-eval-after-load
+                              when unless if))
+      (seq-mapcat #'builder-package--walk-use-package-form (cdr form))))))
+
 (defun builder-package--declared-use-packages (&optional dir)
   "Return symbols declared via `use-package' in init source files.
 Walks .el files under DIR (defaults to `user-emacs-directory'/lisp) by
@@ -983,30 +990,22 @@ Walks .el files under DIR (defaults to `user-emacs-directory'/lisp) by
 `progn'/`with-eval-after-load'/`eval-when-compile' wrappers.  Used to
 augment `builder-package-unused' so packages loaded via `:load-path'
 are not misclassified as unused."
-  (let* ((dir (or dir (expand-file-name "lisp" user-emacs-directory)))
-         (declared '())
-         (walk nil))
-    (setq walk
-          (lambda (form)
-            (when (consp form)
-              (cond
-               ((and (eq (car form) 'use-package) (symbolp (cadr form)))
-                (push (cadr form) declared))
-               ((memq (car form) '(progn prog1 prog2 eval-and-compile
-                                        eval-when-compile with-eval-after-load
-                                        when unless if))
-                (seq-do walk (cdr form)))))))
+  (let ((dir (or dir (expand-file-name "lisp" user-emacs-directory))))
     (when (file-directory-p dir)
-      (seq-do (lambda (file)
-                (with-temp-buffer
-                  (insert-file-contents file)
-                  (goto-char (point-min))
-                  (condition-case nil
-                      (while t (funcall walk (read (current-buffer))))
-                    (end-of-file nil)
-                    (invalid-read-syntax nil))))
-              (directory-files-recursively dir "\\.el\\'")))
-    (seq-uniq declared)))
+      (thread-last (directory-files-recursively dir "\\.el\\'")
+        (seq-mapcat (lambda (file)
+                      (let ((forms '()))
+                        (with-temp-buffer
+                          (insert-file-contents file)
+                          (goto-char (point-min))
+                          (condition-case nil
+                              (while t
+                                (push (read (current-buffer)) forms))
+                            (end-of-file nil)
+                            (invalid-read-syntax nil)))
+                        (seq-mapcat #'builder-package--walk-use-package-form
+                                    (nreverse forms)))))
+        seq-uniq))))
 
 ;;;###autoload
 (defun builder-package-unused (packages)
