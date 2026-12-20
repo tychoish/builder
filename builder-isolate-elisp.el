@@ -230,11 +230,40 @@ pull in unrelated suites in a reused sprite)."
 `make-temp-file' creates RESULT-FILE empty, so existence alone can't
 distinguish a written result from a child that crashed first -- checks
 for actual content, falling back to (cons nil FALLBACK-STRING)."
-  (if (> (file-attribute-size (file-attributes result-file)) 0)
-      (with-temp-buffer
-        (insert-file-contents result-file)
-        (read (current-buffer)))
-    (cons nil fallback-string)))
+  (condition-case read-error
+      (let ((size (file-attribute-size (file-attributes result-file))))
+        (if (and size (> size 0))
+            (with-temp-buffer
+              (insert-file-contents result-file)
+              (read (current-buffer)))
+          (cons nil fallback-string)))
+    (error (cons nil (error-message-string read-error)))))
+
+(defun builder-emacs-conf--consume-isolated-result (result-file buffer)
+  "Read isolated batch result from RESULT-FILE, falling back to BUFFER.
+Always deletes RESULT-FILE when it exists."
+  (unwind-protect
+      (builder-emacs-conf--read-result-file
+       result-file
+       (if (buffer-live-p buffer)
+           (with-current-buffer buffer (buffer-string))
+         ""))
+    (when (file-exists-p result-file)
+      (delete-file result-file))))
+
+(defun builder-emacs-conf--isolated-batch-start (form runner)
+  "Create scratch result file and batch args for FORM, then call RUNNER.
+RUNNER is called with (RESULT-FILE PROGRAM ARGS).  Cleans up
+RESULT-FILE if RUNNER signals an error."
+  (let* ((result-file (make-temp-file "builder-isolated-result-"))
+         (program (builder-emacs-conf--emacs-program))
+         (args (builder-emacs-conf--isolated-batch-args result-file form)))
+    (condition-case err
+        (funcall runner result-file program args)
+      (error
+       (when (file-exists-p result-file)
+         (delete-file result-file))
+       (signal (car err) (cdr err))))))
 
 (defun builder-emacs-conf--report-log (buffer-name output)
   "Replace the contents of BUFFER-NAME with OUTPUT, creating it if needed.
@@ -290,17 +319,16 @@ scratch result file, not stdout/stderr (which byte-compiler warnings also
 write to).  Returns (cons nil PROCESS-OUTPUT) if the child never wrote a
 result -- e.g. FORM signaled outside its own `condition-case', as the
 `do-*' checks above are careful not to."
-  (let* ((result-file (make-temp-file "builder-isolated-result-"))
-         (buf (generate-new-buffer " *builder-isolated-batch*")))
-    (unwind-protect
-        (progn
-          (apply #'call-process (builder-emacs-conf--emacs-program) nil buf nil
-                 (builder-emacs-conf--isolated-batch-args result-file form))
-          (builder-emacs-conf--read-result-file
-           result-file (with-current-buffer buf (buffer-string))))
-      (kill-buffer buf)
-      (when (file-exists-p result-file)
-        (delete-file result-file)))))
+  (builder-emacs-conf--isolated-batch-start
+   form
+   (lambda (result-file program args)
+     (let ((buf (generate-new-buffer " *builder-isolated-batch*")))
+       (unwind-protect
+           (progn
+             (apply #'call-process program nil buf nil args)
+             (builder-emacs-conf--consume-isolated-result result-file buf))
+         (when (buffer-live-p buf)
+           (kill-buffer buf)))))))
 
 ;;;; Fast subprocess transport -- no `package-initialize'
 
@@ -517,25 +545,27 @@ use, where blocking on the subprocess would freeze Emacs.  Reports
 pass/fail with `alert' and leaves the compile log in `*Compile-Log*',
 displaying that buffer on failure."
   (interactive (list (buffer-file-name)))
-  (let ((result-file (make-temp-file "builder-isolated-result-")))
-    (apply #'async-start-process
-           "builder-async-byte-compile" (builder-emacs-conf--emacs-program)
-           (lambda (proc)
-             (let* ((result (builder-emacs-conf--read-result-file
-                             result-file (with-current-buffer (process-buffer proc) (buffer-string))))
-                    (success (car result)))
-               (when (file-exists-p result-file)
-                 (delete-file result-file))
-               (builder-emacs-conf--report-log "*Compile-Log*" (cdr result))
-               (alert (format "isolated byte-compile %s" (if success "passed" "FAILED"))
-                      :title (format "builder-emacs-conf-async-byte-compile-check: %s" file))
-               (if success
-                   (kill-buffer (process-buffer proc))
-                 (display-buffer "*Compile-Log*"))))
-           (builder-emacs-conf--isolated-batch-args
-            result-file
-            (list 'builder-emacs-conf--do-byte-compile-check
-                  (expand-file-name file user-emacs-directory))))))
+  (let ((target (expand-file-name file user-emacs-directory)))
+    (builder-emacs-conf--isolated-batch-start
+     (list 'builder-emacs-conf--do-byte-compile-check target)
+     (lambda (result-file program args)
+       (apply #'async-start-process
+              "builder-async-byte-compile" program
+              (lambda (proc)
+                (let* ((proc-buf (process-buffer proc))
+                       (result (builder-emacs-conf--consume-isolated-result
+                                result-file proc-buf))
+                       (success (car result)))
+                  (builder-emacs-conf--report-log "*Compile-Log*" (cdr result))
+                  (alert (format "isolated byte-compile %s"
+                                 (if success "passed" "FAILED"))
+                         :title (format "builder-emacs-conf-async-byte-compile-check: %s"
+                                        file))
+                  (if success
+                      (when (buffer-live-p proc-buf)
+                        (kill-buffer proc-buf))
+                    (display-buffer "*Compile-Log*"))))
+              args)))))
 
 ;;;; startup profiling -- throwaway daemon, never the live one
 
@@ -824,7 +854,7 @@ Collects candidate files, then hands them to
 staleness-checked chunks on an idle timer.  Runs once on an idle
 timer after startup; also callable interactively for a fresh sweep."
   (interactive)
-  (if (not (or (string-match "NATIVE_COMP" system-configuration-features)
+  (if (not (or (string-match-p "NATIVE_COMP" system-configuration-features)
                (fboundp 'native-compile-async)))
       (message "Native compilation not available in this build")
     (let ((files (builder--emacs-conf-candidate-files)))
