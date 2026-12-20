@@ -20,6 +20,7 @@
 (require 'map)
 (require 'cl-lib)
 (require 'f)
+(require 'clix)
 (require 'eglot-test-at-point nil t)
 (declare-function eglot-test-at-point--go-names-in-buffer "eglot-test-at-point")
 (declare-function org-babel-execute-buffer "ob-core")
@@ -896,6 +897,26 @@ Calls `builder-org-babel-execute-file' on each file found by
   (interactive (list (read-directory-name "Execute org files in: ")))
   (seq-do #'builder-org-babel-execute-file
           (directory-files-recursively directory "\\.org\\'")))
+
+;;;###autoload
+(register-clix-flag org-exec
+  :flag "--org-exec"
+  :doc "Execute an Org file's Babel blocks."
+  :action (progn
+            (require 'org)
+            (require 'ob)
+            (builder-org-babel-execute-file clix-arg-org-exec))
+  :final t)
+
+;;;###autoload
+(register-clix-flag org-exec-dir
+  :flag "--org-exec-dir"
+  :doc "Execute Org Babel blocks in a directory."
+  :action (progn
+            (require 'org)
+            (require 'ob)
+            (builder-org-babel-execute-directory clix-arg-org-exec-dir))
+  :final t)
 
 (builder-register-candidates
  :no-hook t
