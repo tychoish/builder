@@ -13,6 +13,8 @@
 (require 'f)
 (require 'builder)
 
+(defvar argi)
+(defvar command-line-args-left)
 (defvar org-confirm-babel-evaluate)
 
 (defun builder-generators-test--make-temp-dir (prefix)
@@ -541,6 +543,29 @@
                           (map-elt dir-tbl "org-babel-execute <org-proj> (fresh emacs)"))
                          (format "emacs --org-exec-dir %s" (shell-quote-argument root)))))
       (delete-directory root t))))
+
+(ert-deftest builder-generators-test/org-exec-clix-flags ()
+  "Verify `--org-exec' and `--org-exec-dir' clix flags are registered and executable."
+  (should (fboundp 'cli/org-exec))
+  (should (fboundp 'cli/org-exec-dir))
+  (should (memq 'cli/org-exec command-line-functions))
+  (should (memq 'cli/org-exec-dir command-line-functions))
+  (let ((called nil)
+        (exits nil))
+    (cl-letf (((symbol-function 'builder-org-babel-execute-file)
+               (lambda (file) (push (list 'file file) called)))
+              ((symbol-function 'builder-org-babel-execute-directory)
+               (lambda (dir) (push (list 'dir dir) called)))
+              ((symbol-function 'kill-emacs)
+               (lambda (code &rest _) (push code exits))))
+      (dlet ((argi "--org-exec")
+             (command-line-args-left '("/tmp/test.org")))
+        (should (cli/org-exec)))
+      (dlet ((argi "--org-exec-dir")
+             (command-line-args-left '("/tmp/org-dir")))
+        (should (cli/org-exec-dir))))
+    (should (equal (reverse called) '((file "/tmp/test.org") (dir "/tmp/org-dir"))))
+    (should (equal exits '(0 0)))))
 
 (provide 'test-builder-generators)
 ;;; test-builder-generators.el ends here
