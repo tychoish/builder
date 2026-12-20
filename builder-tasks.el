@@ -20,10 +20,6 @@
 (require 'map)
 (require 'cl-lib)
 (require 'f)
-(require 'xtd-f)
-(require 'xtd-macro)
-(require 'xtd-project)
-(require 'xtd-s)
 (require 'eglot-test-at-point nil t)
 (declare-function eglot-test-at-point--go-names-in-buffer "eglot-test-at-point")
 (declare-function org-babel-execute-buffer "ob-core")
@@ -34,22 +30,75 @@
 (require 'builder-isolate-elisp)
 (require 'builder-rust)
 
-(f-directories-containing-file-with-extension-function "go")
-(f-directories-containing-file-with-extension-function "py")
-(f-directories-containing-file-with-extension-function "rs")
-(f-directories-containing-file-with-extension-function "el")
+(declare-function builder--trimmed-or-nil "builder-core" (value))
+(declare-function builder--mode-buffers-for-project "builder-core" (&optional mode))
+(declare-function builder--buffer-name-function "builder-core" (name))
+(declare-function builder--add-finish-hook "builder-core" (buffer fn))
+(declare-function builder-elisp-package-directories "builder-elisp" (root &optional name))
+(declare-function builder-emacs-conf--builder-library-dir "builder-isolate-elisp" ())
 
-(f-directories-containing-file-with-extension-function "md")
-(f-directories-containing-file-with-extension-function "txt")
-(f-directories-containing-file-with-extension-function "rst")
-(f-directories-containing-file-with-extension-function "org")
-(f-directories-containing-file-with-extension-function "mdwn")
+(defun builder--shortest-string (a b)
+  "Return the shorter of strings A and B, preferring A on a tie."
+  (if (>= (length b) (length a)) a b))
 
-(f-directories-containing-file-function "Cargo.toml")
-(f-directories-containing-file-function "go.mod")
-(f-directories-containing-file-function "justfile")
-(f-directories-containing-file-function "makefile" "Makefile" "GNUmakefile")
-(f-directories-containing-file-function "pyproject.toml")
+(defun builder--join-non-empty (separator &rest parts)
+  "Join non-empty trimmed strings in PARTS using SEPARATOR."
+  (mapconcat #'identity
+             (thread-last
+               parts
+               (seq-filter #'stringp)
+               (seq-map #'string-trim)
+               (seq-remove #'string-empty-p))
+             separator))
+
+(defun builder--compress-path (path &optional max-len)
+  "Truncate each component of PATH to at most MAX-LEN characters (default 5)."
+  (let ((limit (or max-len 5))
+        (sep (f-path-separator)))
+    (mapconcat #'identity
+               (thread-last
+                 (f-split path)
+                 (seq-map (lambda (part)
+                            (cond
+                             ((string-equal part sep) "")
+                             ((length> part limit) (substring part 0 limit))
+                             (t part)))))
+               sep)))
+
+(defun builder--directory-regular-files (path)
+  "Return regular files inside PATH (a directory, file's parent, or list)."
+  (cond
+   ((stringp path)
+    (cond
+     ((file-directory-p path) (f-entries path #'file-regular-p))
+     ((file-regular-p path) (f-entries (f-dirname path) #'file-regular-p))))
+   ((listp path)
+    (seq-mapcat #'builder--directory-regular-files path))))
+
+(defun builder--directories-with-extension (paths extension)
+  "Return unique directories in PATHS containing a file with EXTENSION.
+PATHS may be a path string or a list of paths."
+  (let ((ext (string-trim-left extension "\\.")))
+    (thread-last
+      (builder--directory-regular-files paths)
+      (seq-filter (lambda (file) (equal (file-name-extension file) ext)))
+      (seq-map #'f-dirname)
+      (seq-uniq))))
+
+(defun builder--directories-with-file (paths &rest filenames)
+  "Return unique directories in PATHS containing any file in FILENAMES.
+PATHS may be a path string or a list of paths."
+  (thread-last
+    (builder--directory-regular-files paths)
+    (seq-filter (lambda (file) (member (file-name-nondirectory file) filenames)))
+    (seq-map #'f-dirname)
+    (seq-uniq)))
+
+(defun builder--directory-contains-file-p (path filename)
+  "Return the first regular file in PATH whose basename equals FILENAME."
+  (seq-find (lambda (file)
+              (f-equal-p filename (file-name-nondirectory file)))
+            (builder--directory-regular-files path)))
 
 
 (defcustom builder-candidate-functions
@@ -103,14 +152,14 @@ Each function is called with four arguments:
 	     (list (make-builder-candidate
 		  :directory default-directory
 		  :command (format "vale --output=line %s" filename)
-		  :name (format "vale check %s" (f-collapse-homedir filename))
+		  :name (format "vale check %s" (abbreviate-file-name filename))
 		  :annotation "find errors in the current file"
 		  :priority 0
 		  :hook (lambda (buffer msg) (builder--vale-insert-statistics buffer msg :filename filename)))
 		 (make-builder-candidate
 		  :directory default-directory
 		  :command (format "vale --ls-metrics %s" filename)
-		  :name (format "vale report %s" (f-collapse-homedir filename))
+		  :name (format "vale report %s" (abbreviate-file-name filename))
 		  :annotation "report statistics about the current file"
 		  :priority 0))))
 
@@ -141,7 +190,7 @@ Each function is called with four arguments:
 		     (seq-map (lambda (it)
 				(let ((operation-directory it))
 				  (make-builder-candidate
-				   :name (format "rerun from %s [%s]" buf (f-visually-compress-to-five operation-directory))
+				   :name (format "rerun from %s [%s]" buf (builder--compress-path operation-directory))
 				   :command command
 				   :directory operation-directory
 				   :annotation (format "command '%s' from %s in %s" command buf operation-directory)
@@ -151,9 +200,9 @@ Each function is called with four arguments:
 					  (list project-root-directory (builder--buffer-directory buf) default-directory))))))
 		 (seq-keep
 		  (lambda (it) (with-current-buffer it
-				 (when-let* ((command (s-trimmed-or-nil (car compilation-arguments))))
+				 (when-let* ((command (builder--trimmed-or-nil (car compilation-arguments))))
 				   (cons command it))))
-		  (mode-buffers-for-project :mode 'compilation-mode))))
+		  (builder--mode-buffers-for-project 'compilation-mode))))
 
 (builder-register-candidates
  :no-hook t
@@ -164,17 +213,11 @@ Each function is called with four arguments:
 			  (target (alist-get 'target it))
 			  (is-current-directory (f-equal-p default-directory directory))
 			  (is-project-root (f-equal-p project-root-directory directory))
-			  (display-directory (s-shortest
+			  (display-directory (builder--shortest-string
 					     (string-remove-suffix project-root-directory directory)
 					     (if is-project-root
 						 (concat "<" project-name ">")
-					       (f-collapse-homedir directory))))
-			  (command-template (if is-current-directory
-					       (format "make %%s%s" target)
-					     (format "make %%s-C %s %s" directory target)))
-			  (name-template (if is-current-directory
-					    command-template
-					  (string-replace directory display-directory command-template)))
+					       (abbreviate-file-name directory))))
 			  (annotation-template (cond
 					       (is-project-root (format "build target %s in project root (%s)" target display-directory))
 					       (is-current-directory (format "build target %s in current directory (%s)" target display-directory))
@@ -183,10 +226,17 @@ Each function is called with four arguments:
 				(let ((flag (car it))
 				      (annotation-suffix (cdr it)))
 				  (make-builder-candidate
-				   :name (format name-template flag)
-				   :command (format command-template flag)
+				   :name (if is-current-directory
+					     (format "make %s%s" flag target)
+					   (format "make %s-C %s %s" flag display-directory target))
+				   :command (if is-current-directory
+						(format "make %s%s" flag (shell-quote-argument target))
+					      (format "make %s-C %s %s"
+						      flag
+						      (shell-quote-argument directory)
+						      (shell-quote-argument target)))
 				   :directory directory
-				   :annotation (s-join-with-space annotation-template annotation-suffix))))
+				   :annotation (builder--join-non-empty " " annotation-template annotation-suffix))))
 			      '((""	  "")
 				("-k "	  ", continuing on error")
 				("-B "	  ", unconditionally")
@@ -202,7 +252,7 @@ Each function is called with four arguments:
 						`((target . ,target)
 						  (directory . ,default-directory))))
 					    makefile-report)))))
-		  (f-directories-containing-file-makefile directories))))
+		  (builder--directories-with-file directories "makefile" "Makefile" "GNUmakefile"))))
 
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -302,14 +352,13 @@ Signals `user-error` if not in a Go module/project or if `go` or
         (let ((comp-buf (compilation-start
                          cmd
                          'compilation-mode
-                         (compile-buffer-name buf-name))))
-          (with-current-buffer comp-buf
-            (add-hook 'compilation-finish-functions
-                      (lambda (_buffer msg)
-                        (when (string-match-p "finished" msg)
-                          (message "Go coverage converted to %s" lcov-info)
-                          (builder-go-coverage--refresh-buffers root-dir)))
-                      nil t))
+                         (builder--buffer-name-function buf-name))))
+          (builder--add-finish-hook
+           comp-buf
+           (lambda (_buffer msg)
+             (when (string-match-p "finished" msg)
+               (message "Go coverage converted to %s" lcov-info)
+               (builder-go-coverage--refresh-buffers root-dir))))
           comp-buf)))))
 
 (builder-register-candidates
@@ -320,44 +369,46 @@ Signals `user-error` if not in a Go module/project or if `go` or
 		   (let* ((prefix (concat "." (f-path-separator)))
 			  (directory it)
 			  (operation-directory (cond
-				((or (f-equal-p directory project-root-directory) (f-directory-contains-go-mod-file directory)) "./")
+				((or (f-equal-p directory project-root-directory) (builder--directory-contains-file-p directory "go.mod")) "./")
 				((string-prefix-p prefix directory) directory)
 				((string-prefix-p (f-path-separator) directory) directory)
 				(t (concat prefix directory))))
 			  (operation-directory-tree (f-join operation-directory "..."))
 			  (operation-directory-tree (if (string-equal "..." operation-directory-tree) "./..." operation-directory-tree))
-			  (short-path (f-collapse-homedir operation-directory))
+			  (short-path (abbreviate-file-name operation-directory))
 			  (package-path (string-replace project-root-directory "" operation-directory))
 			  (path-for-project-tag (cond ((f-equal-p operation-directory project-root-directory) "")
 						      ((equal short-path package-path) "")
 						      (t package-path)))
-			  (proj-path-for-name (s-join-with-space (format "<%s>/%s" project-name
-									 (f-visually-compress-to-five path-for-project-tag)))))
+			  (proj-path-for-name (builder--join-non-empty " " (format "<%s>/%s" project-name
+									           (builder--compress-path path-for-project-tag)))))
 		     (append
 		      (list (make-builder-candidate
-			   :name (s-join-with-space "go build" (f-join proj-path-for-name "..."))
-			   :command (s-join-with-space "go build" operation-directory-tree)
+			   :name (builder--join-non-empty " " "go build" (f-join proj-path-for-name "..."))
+			   :command (builder--join-non-empty " " "go build" operation-directory-tree)
 			   :directory directory
-			   :annotation (s-join-with-space "build in" project-name "at" short-path "recursively"))
+			   :annotation (builder--join-non-empty " " "build in" project-name "at" short-path "recursively"))
 			  (make-builder-candidate
-			   :name (s-join-with-space "go build +tests" (f-join proj-path-for-name "..."))
-			   :command (s-join-with-space "go test -run=NOOP" operation-directory-tree)
+			   :name (builder--join-non-empty " " "go build +tests" (f-join proj-path-for-name "..."))
+			   :command (builder--join-non-empty " " "go test -run=NOOP" operation-directory-tree)
 			   :directory directory
-			   :annotation (s-join-with-space "build in (including tests) for" project-name "at" short-path "recursively"))
+			   :annotation (builder--join-non-empty " " "build in (including tests) for" project-name "at" short-path "recursively"))
 			  (make-builder-candidate
-			   :name (s-join-with-space "go test +race +coverage +gaps" proj-path-for-name)
+			   :name (builder--join-non-empty " " "go test +race +coverage +gaps" proj-path-for-name)
 			   :directory directory
-			   :command (s-join-with-space
+			   :command (builder--join-non-empty
+				     " "
 				     "go test -coverprofile=coverage.out -race" operation-directory ";"
 				     "go tool cover -html=coverage.out -o=coverage.html;"
-				     (s-join-with-pipe
+				     (builder--join-non-empty
+				      " | "
 				      "go tool cover -func=coverage.out"
 				      "sed -r \"$(go list -f='s%{{.ImportPath}}%{{.Dir}}%')\""
 				      "grep -v '100.0%'"
 				      "column -t;"))
-			   :annotation (s-join-with-space "collect and report coverage data for" short-path))
+			   :annotation (builder--join-non-empty " " "collect and report coverage data for" short-path))
 			  (make-builder-candidate
-			   :name (s-join-with-space "go test +cov2lcov" proj-path-for-name)
+			   :name (builder--join-non-empty " " "go test +cov2lcov" proj-path-for-name)
 			   :directory directory
 			   :command (format "go test -coverprofile=%s %s && gcov2lcov -infile %s -outfile %s"
 					    (shell-quote-argument (expand-file-name "coverage/cover.out" project-root-directory))
@@ -367,7 +418,7 @@ Signals `user-error` if not in a Go module/project or if `go` or
 			   :hook (lambda (_buf msg)
 				   (when (string-match-p "finished" msg)
 				     (builder-go-coverage--refresh-buffers project-root-directory)))
-			   :annotation (s-join-with-space "collect coverage and generate lcov.info for" short-path)))
+			   :annotation (builder--join-non-empty " " "collect coverage and generate lcov.info for" short-path)))
 		      (seq-mapcat
 		       (lambda (it)
 			 (let ((command-prefix (car it))
@@ -377,10 +428,10 @@ Signals `user-error` if not in a Go module/project or if `go` or
 			      (let* ((timeout-spec it)
 				     (is-default (equal timeout-spec ""))
 				     (timeout-arg (unless is-default (concat "--timeout=" timeout-spec)))
-				     (timeout-name (if is-default "no timeout" (s-join-with-space "a" timeout-spec "timeout"))))
+				     (timeout-name (if is-default "no timeout" (builder--join-non-empty " " "a" timeout-spec "timeout"))))
 				(make-builder-candidate
-				 :name (s-join-with-space command-prefix timeout-spec (f-join proj-path-for-name "..."))
-				 :command (s-join-with-space command-prefix timeout-arg operation-directory-tree)
+				 :name (builder--join-non-empty " " command-prefix timeout-spec (f-join proj-path-for-name "..."))
+				 :command (builder--join-non-empty " " command-prefix timeout-arg operation-directory-tree)
 				 :directory directory
 				 :annotation (format "run go test in %s recursively with %s and %s" short-path annotation-prefix timeout-name))))
 			    '("10s" "30s" "1m"))))
@@ -398,8 +449,8 @@ Signals `user-error` if not in a Go module/project or if `go` or
 		 (seq-uniq
 		  (seq-filter #'identity
 			      (append
-			       (f-directories-containing-file-with-extension-go directories)
-			       (f-directories-containing-file-go-mod project-root-directory))))))
+			       (builder--directories-with-extension directories "go")
+			       (builder--directories-with-file project-root-directory "go.mod"))))))
 (builder-register-candidates
  :no-hook t
  :name "go-files"
@@ -408,7 +459,7 @@ Signals `user-error` if not in a Go module/project or if `go` or
 				   (thing-at-point 'filename)))
 		       (exists (file-exists-p filename))
 		       (is-golang (string-equal (file-name-extension filename) "go"))
-		       (short-filename (f-collapse-homedir filename))
+		       (short-filename (abbreviate-file-name filename))
 		       (basename (file-name-nondirectory filename)))
 	     (list (make-builder-candidate
 		  :name (format "gofumpt +extra %s" basename)
@@ -444,7 +495,7 @@ Signals `user-error` if not in a Go module/project or if `go` or
              (_         (string-suffix-p "_test.go" filename))
              (directory (f-dirname filename))
              (basename  (file-name-nondirectory filename))
-             (short-path (f-collapse-homedir directory))
+             (short-path (abbreviate-file-name directory))
              ((fboundp 'eglot-test-at-point--go-names-in-buffer))
              (test-names (eglot-test-at-point--go-names-in-buffer)))
    (seq-mapcat
@@ -464,8 +515,8 @@ Signals `user-error` if not in a Go module/project or if `go` or
                 (let ((timeout-flag (format "-timeout=%s" it))
                       (timeout-label it))
                   (make-builder-candidate
-                   :name       (s-join-with-space "go test -v" race-label timeout-label test-name basename)
-                   :command    (s-join-with-space "go test -v" race-flag timeout-flag run-flags ".")
+                   :name       (builder--join-non-empty " " "go test -v" race-label timeout-label test-name basename)
+                   :command    (builder--join-non-empty " " "go test -v" race-flag timeout-flag run-flags ".")
                    :directory  directory
                    :annotation (format "run %s %s in %s" type-name test-name short-path)
                    :priority   0)))
@@ -477,7 +528,7 @@ Signals `user-error` if not in a Go module/project or if `go` or
 (builder-register-candidates
  :no-hook t
  :name "go-modules"
- :pipeline (let ((go-mod-directories (f-directories-containing-file-go-mod directories)))
+ :pipeline (let ((go-mod-directories (builder--directories-with-file directories "go.mod")))
 	     (seq-mapcat
 	      (lambda (it)
 		(let ((filename (file-name-nondirectory it))
@@ -493,7 +544,7 @@ Signals `user-error` if not in a Go module/project or if `go` or
 			 :name name
 			 :command command
 			 :directory directory
-			 :annotation (s-join-with-space annotation filename))))
+			 :annotation (builder--join-non-empty " " annotation filename))))
 		    (append
 		     '(("lint run"         "golangci-lint run"        "run `golangci-lint' in package")
 		       ("lint fix"         "golangci-lint run --fix"  "run `golangci-lint' and fix trivial errors in package")
@@ -546,7 +597,7 @@ Signals `user-error` if not in a Go module/project or if `go` or
 		 :command "ruff analyze"
 		 :directory it
 		 :annotation (format "run `ruff analyze' in package %s" it))))
-	     (f-directories-containing-file-pyproject-toml directories)))
+	     (builder--directories-with-file directories "pyproject.toml")))
 
 (builder-register-candidates
  :no-hook t
@@ -566,13 +617,13 @@ Signals `user-error` if not in a Go module/project or if `go` or
 		 :command (format "isort --force-single-line-imports %s" it)
 		 :directory it
 		 :annotation (format "run `isort' in the directory %s (single line imports)" it))))
-	     (f-directories-containing-file-with-extension-py directories)))
+	     (builder--directories-with-extension directories "py")))
 
 (builder-register-candidates
  :no-hook t
  :name "rust-project"
  :pipeline (let* ((root project-root-directory)
-		  (annotation-root (f-collapse-homedir root))
+		  (annotation-root (abbreviate-file-name root))
 		  (is-workspace (builder-rust-workspace-p root))
 		  (packages (builder-rust-packages root)))
 	     (append
@@ -648,7 +699,7 @@ Signals `user-error` if not in a Go module/project or if `go` or
 		     :annotation (format "run cargo %s in package %s" target pkg)))
 		  '("build" "check" "test" "clippy" "fmt")))
 	       packages)
-	      (when (f-directories-containing-file-cargo-toml root)
+	      (when (builder--directories-with-file root "Cargo.toml")
 		(seq-mapcat
 		 (lambda (target)
 		   (list
@@ -672,7 +723,7 @@ Signals `user-error` if not in a Go module/project or if `go` or
  :pipeline (seq-mapcat
 	     (lambda (it)
 	       (let ((directory it)
-		     (annotation-directory (f-collapse-homedir it)))
+		     (annotation-directory (abbreviate-file-name it)))
 		 (seq-map
 		  (lambda (it)
 		    (make-builder-candidate
@@ -683,13 +734,13 @@ Signals `user-error` if not in a Go module/project or if `go` or
 			      (output (shell-command-to-string "just --summary"))
 			      (candidates (split-string output)))
 		    candidates))))
-	     (f-directories-containing-file-justfile directories)))
+	     (builder--directories-with-file directories "justfile")))
 (cl-defun builder--vale-insert-statistics (buffer _message &key filename)
   "Insert vale statistics for FILENAME into BUFFER."
   (interactive)
   (let* ((table (json-parse-string (shell-command-to-string (format "vale ls-metrics --output=line %s" filename)))))
     (with-current-buffer buffer
-      (insert (format "\nstatistics for %s" (propertize (f-collapse-homedir filename) 'face 'italic)))
+      (insert (format "\nstatistics for %s" (propertize (abbreviate-file-name filename) 'face 'italic)))
       (map-do (lambda (key value) (insert (format "\n%s:%s" (propertize key 'face 'bold) value)))
               table))))
 
@@ -701,41 +752,69 @@ Signals `user-error` if not in a Go module/project or if `go` or
   "Return a list of .el files in DIRECTORY, excluding byte-compiled .elc files."
   (seq-filter (lambda (it) (string-equal (file-name-extension it) "el")) (f-entries directory #'file-regular-p)))
 
+(defun builder--elisp-batch-load-flags (project-root &optional include-builder-dir)
+  "Return shell-quoted `-L' flags for batch Emacs Lisp commands in PROJECT-ROOT.
+Includes `user-emacs-directory'/lisp, package directories under PROJECT-ROOT,
+and when INCLUDE-BUILDER-DIR is non-nil, the builder library directory."
+  (let* ((lisp-dir (expand-file-name "lisp" user-emacs-directory))
+         (dirs (seq-uniq
+                (seq-filter (lambda (dir) (and dir (file-directory-p dir)))
+                            (append (list lisp-dir
+                                          (when include-builder-dir
+                                            (builder-emacs-conf--builder-library-dir)))
+                                    (builder-elisp-package-directories project-root)))
+                #'f-equal-p)))
+    (mapconcat (lambda (dir) (format "-L %s" (shell-quote-argument dir)))
+               dirs
+               " ")))
+
+(defun builder--elisp-batch-candidates (load-flags target-args directory specs)
+  "Build `builder-candidate' structs for batch Emacs Lisp tools.
+LOAD-FLAGS are `-L' CLI flags, TARGET-ARGS is the shell-quoted target
+argument string, DIRECTORY is the working directory, and SPECS is a list
+of (NAME REQUIRE-SYM FUNC ANNOTATION) tuples."
+  (seq-map
+   (lambda (spec)
+     (pcase-let ((`(,name ,req ,fn ,anno) spec))
+       (make-builder-candidate
+        :name name
+        :command (builder--join-non-empty
+                  " "
+                  "emacs --batch"
+                  load-flags
+                  "-f package-initialize"
+                  (when req (format "--eval \"(require '%s)\"" req))
+                  "-f" fn
+                  target-args)
+        :directory directory
+        :annotation anno)))
+   specs))
+
 (builder-register-candidates
  :no-hook t
  :name "emacs-lisp-file"
  :pipeline
  (when-let* ((filename (buffer-file-name))
              (_ (derived-mode-p 'emacs-lisp-mode))
-             (short-name (f-collapse-homedir filename))
+             (short-name (abbreviate-file-name filename))
              (basename (file-name-nondirectory filename))
              (directory (f-dirname filename))
-             (lisp-dir (f-join user-emacs-directory "lisp")))
-   (list (make-builder-candidate
-        :name (format "byte-compile %s" basename)
-        :command (format "emacs --batch -L %s -f package-initialize -f batch-byte-compile %s" lisp-dir filename)
-        :directory directory
-        :annotation (format "byte-compile %s" short-name))
-       (make-builder-candidate
-        :name (format "relint %s" basename)
-        :command (format "emacs --batch -L %s -f package-initialize --eval \"(require 'relint)\" -f relint-batch %s" lisp-dir filename)
-        :directory directory
-        :annotation (format "check regexps in %s" short-name))
-       (make-builder-candidate
-        :name (format "package-lint %s" basename)
-        :command (format "emacs --batch -L %s -f package-initialize --eval \"(require 'package-lint)\" -f package-lint-batch-and-exit %s" lisp-dir filename)
-        :directory directory
-        :annotation (format "lint package metadata in %s" short-name))
-       (make-builder-candidate
-        :name (format "elisp-lint %s" basename)
-        :command (format "emacs --batch -L %s -f package-initialize --eval \"(require 'elisp-lint)\" -f elisp-lint-files-batch %s" lisp-dir filename)
-        :directory directory
-        :annotation (format "run elisp-lint on %s" short-name))
-       (make-builder-candidate
-        :name (format "elsa %s" basename)
-        :command (format "emacs --batch -L %s -f package-initialize --eval \"(require 'elsa)\" -f elsa-run %s" lisp-dir filename)
-        :directory directory
-        :annotation (format "run elsa type analysis on %s" short-name)))))
+             (load-flags (builder--elisp-batch-load-flags project-root-directory))
+             (quoted-file (shell-quote-argument filename)))
+   (builder--elisp-batch-candidates
+    load-flags
+    quoted-file
+    directory
+    `((,(format "byte-compile %s" basename) nil "batch-byte-compile"
+       ,(format "byte-compile %s" short-name))
+      (,(format "relint %s" basename) relint "relint-batch"
+       ,(format "check regexps in %s" short-name))
+      (,(format "package-lint %s" basename) package-lint "package-lint-batch-and-exit"
+       ,(format "lint package metadata in %s" short-name))
+      (,(format "elisp-lint %s" basename) elisp-lint "elisp-lint-files-batch"
+       ,(format "run elisp-lint on %s" short-name))
+      (,(format "elsa %s" basename) elsa "elsa-run"
+       ,(format "run elsa type analysis on %s" short-name))))))
 
 (builder-register-candidates
  :no-hook t
@@ -744,33 +823,22 @@ Signals `user-error` if not in a Go module/project or if `go` or
  (when-let* ((_ (derived-mode-p 'emacs-lisp-mode))
              (el-files (builder--el-files-in-directory project-root-directory))
              (_ el-files)
-             (file-args (string-join el-files " "))
-             (lisp-dir (f-join user-emacs-directory "lisp")))
-   (list (make-builder-candidate
-        :name (format "byte-compile <%s>" project-name)
-        :command (format "emacs --batch -L %s -f package-initialize -f batch-byte-compile %s" lisp-dir file-args)
-        :directory project-root-directory
-        :annotation (format "byte-compile all .el files in %s" project-name))
-       (make-builder-candidate
-        :name (format "relint <%s>" project-name)
-        :command (format "emacs --batch -L %s -f package-initialize --eval \"(require 'relint)\" -f relint-batch %s" lisp-dir file-args)
-        :directory project-root-directory
-        :annotation (format "check regexps across all .el files in %s" project-name))
-       (make-builder-candidate
-        :name (format "package-lint <%s>" project-name)
-        :command (format "emacs --batch -L %s -f package-initialize --eval \"(require 'package-lint)\" -f package-lint-batch-and-exit %s" lisp-dir file-args)
-        :directory project-root-directory
-        :annotation (format "lint package metadata across all .el files in %s" project-name))
-       (make-builder-candidate
-        :name (format "elisp-lint <%s>" project-name)
-        :command (format "emacs --batch -L %s -f package-initialize --eval \"(require 'elisp-lint)\" -f elisp-lint-files-batch %s" lisp-dir file-args)
-        :directory project-root-directory
-        :annotation (format "run elisp-lint across all .el files in %s" project-name))
-       (make-builder-candidate
-        :name (format "elsa <%s>" project-name)
-        :command (format "emacs --batch -L %s -f package-initialize --eval \"(require 'elsa)\" -f elsa-run %s" lisp-dir file-args)
-        :directory project-root-directory
-        :annotation (format "run elsa type analysis across all .el files in %s" project-name)))))
+             (file-args (mapconcat #'shell-quote-argument el-files " "))
+             (load-flags (builder--elisp-batch-load-flags project-root-directory)))
+   (builder--elisp-batch-candidates
+    load-flags
+    file-args
+    project-root-directory
+    `((,(format "byte-compile <%s>" project-name) nil "batch-byte-compile"
+       ,(format "byte-compile all .el files in %s" project-name))
+      (,(format "relint <%s>" project-name) relint "relint-batch"
+       ,(format "check regexps across all .el files in %s" project-name))
+      (,(format "package-lint <%s>" project-name) package-lint "package-lint-batch-and-exit"
+       ,(format "lint package metadata across all .el files in %s" project-name))
+      (,(format "elisp-lint <%s>" project-name) elisp-lint "elisp-lint-files-batch"
+       ,(format "run elisp-lint across all .el files in %s" project-name))
+      (,(format "elsa <%s>" project-name) elsa "elsa-run"
+       ,(format "run elsa type analysis across all .el files in %s" project-name))))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -835,7 +903,7 @@ Calls `builder-org-babel-execute-file' on each file found by
  :pipeline
  (when-let* ((filename (buffer-file-name))
              (_ (derived-mode-p 'org-mode))
-             (short-name (f-collapse-homedir filename))
+             (short-name (abbreviate-file-name filename))
              (basename (file-name-nondirectory filename))
              (directory (f-dirname filename)))
    (list (make-builder-candidate
@@ -882,7 +950,7 @@ Calls `builder-org-babel-execute-file' on each file found by
  (when-let* ((_ (derived-mode-p 'emacs-lisp-mode))
              (_ (builder-elisp-package-p project-root-directory))
              (display-name (builder-elisp-package--name project-root-directory))
-             (lisp-dir (f-join user-emacs-directory "lisp")))
+             (load-flags (builder--elisp-batch-load-flags project-root-directory t)))
    (seq-map
     (lambda (it)
       (let ((op (car it))
@@ -890,7 +958,13 @@ Calls `builder-org-babel-execute-file' on each file found by
 	    (desc (caddr it)))
 	(make-builder-candidate
 	 :name (format "%s-<%s>" op display-name)
-	 :command (format "emacs --batch -L %s -f package-initialize --eval \"(require 'builder)\" -f %s" lisp-dir fn)
+	 :command (builder--join-non-empty
+		   " "
+		   "emacs --batch"
+		   load-flags
+		   "-f package-initialize"
+		   "--eval \"(require 'builder)\""
+		   "-f" fn)
 	 :directory project-root-directory
 	 :annotation (format "%s elisp package <%s>" desc display-name))))
     '(("check-package"     "elpaish-run-checks" "run all checks (lint/test/compile) for")
@@ -907,18 +981,26 @@ Calls `builder-org-babel-execute-file' on each file found by
  :pipeline
  (when-let* ((_ (derived-mode-p 'emacs-lisp-mode))
              (test-files (builder-elisp-package--test-files project-root-directory))
-             (lisp-dir (f-join user-emacs-directory "lisp")))
+             (load-flags (builder--elisp-batch-load-flags project-root-directory t))
+             (test-dir (expand-file-name "test" project-root-directory)))
    (seq-map
     (lambda (file)
-      (let ((rel-file (f-relative file project-root-directory)))
+      (let* ((rel-file (f-relative file project-root-directory))
+             (eval-form (format "(progn (add-to-list 'load-path %S) (when (file-directory-p %S) (add-to-list 'load-path %S)) (load %S) (ert-run-tests-batch-and-exit))"
+                                project-root-directory
+                                test-dir
+                                test-dir
+                                file)))
         (make-builder-candidate
          :name (format "ert-test-file <%s>" rel-file)
-         :command (format "emacs --batch -L %s -f package-initialize --eval \"(require 'builder)\" --eval \"(progn (add-to-list 'load-path \\\"%s\\\") (when (file-directory-p \\\"%s\\\") (add-to-list 'load-path \\\"%s\\\")) (load \\\"%s\\\") (ert-run-tests-batch-and-exit))\""
-                          lisp-dir
-                          project-root-directory
-                          (expand-file-name "test" project-root-directory)
-                          (expand-file-name "test" project-root-directory)
-                          file)
+         :command (builder--join-non-empty
+                   " "
+                   "emacs --batch"
+                   load-flags
+                   "-f package-initialize"
+                   "--eval \"(require 'builder)\""
+                   "--eval"
+                   (shell-quote-argument eval-form))
          :directory project-root-directory
          :annotation (format "run ERT tests in %s" rel-file))))
     test-files)))
@@ -930,10 +1012,16 @@ Calls `builder-org-babel-execute-file' on each file found by
  (when-let* ((_ (derived-mode-p 'emacs-lisp-mode))
              (_ (not (builder-elisp-package-p project-root-directory)))
              (test-files (builder-elisp-package--test-files project-root-directory))
-             (lisp-dir (f-join user-emacs-directory "lisp")))
+             (load-flags (builder--elisp-batch-load-flags project-root-directory t)))
    (list (make-builder-candidate
           :name (format "test-project-ert-all-<%s>" project-name)
-          :command (format "emacs --batch -L %s -f package-initialize --eval \"(require 'builder)\" -f builder-elisp-package-test" lisp-dir)
+          :command (builder--join-non-empty
+                    " "
+                    "emacs --batch"
+                    load-flags
+                    "-f package-initialize"
+                    "--eval \"(require 'builder)\""
+                    "-f builder-elisp-package-test")
           :directory project-root-directory
           :annotation (format "run all ERT tests for project <%s>" project-name)))))
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -975,7 +1063,7 @@ Calls `builder-org-babel-execute-file' on each file found by
  :pipeline
  (when-let* ((filename (buffer-file-name))
              (_ (derived-mode-p 'emacs-lisp-mode))
-             (short-name (f-collapse-homedir filename))
+             (short-name (abbreviate-file-name filename))
              (basename (file-name-nondirectory filename))
              (directory (f-dirname filename)))
    (list (make-builder-candidate
