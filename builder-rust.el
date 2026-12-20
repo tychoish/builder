@@ -17,8 +17,6 @@
 (require 'seq)
 (require 'subr-x)
 (require 'f)
-(require 'xtd-f)
-(require 'xtd-project)
 (require 'builder-core)
 
 (defgroup builder-rust nil

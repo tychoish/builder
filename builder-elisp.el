@@ -23,10 +23,9 @@
 (require 'map)
 (require 'cl-lib)
 (require 'f)
-(require 'xtd-f)
-(require 'xtd-project)
 (require 'builder-core)
 
+(declare-function builder--project-root "builder-core" ())
 (declare-function lm-header "lisp-mnt")
 (declare-function ewoc-buffer "ewoc" (ewoc))
 (declare-function package-build-archive "package-build")
@@ -259,11 +258,11 @@ Resolves candidate paths via `builder-elisp-package-path-resolvers'."
   (builder-elisp-package--locate-file root ".el"))
 
 (defun builder-elisp-package--resolve (&optional root require-main)
-  "Resolve package metadata for ROOT (defaults to `approximate-project-root').
+  "Resolve package metadata for ROOT (defaults to `builder--project-root').
 Returns a list (ROOT NAME MAIN-FILE).
 When REQUIRE-MAIN is non-nil and MAIN-FILE is nil, signals an error
 \(`error' if REQUIRE-MAIN is `error', `user-error' otherwise)."
-  (let* ((resolved-root (file-name-as-directory (or root (approximate-project-root))))
+  (let* ((resolved-root (file-name-as-directory (or root (builder--project-root))))
          (name (builder-elisp-package--name resolved-root))
          (main-file (builder-elisp-package--main-file resolved-root)))
     (when (and require-main (not main-file))
@@ -273,8 +272,8 @@ When REQUIRE-MAIN is non-nil and MAIN-FILE is nil, signals an error
 
 (defun builder-elisp-package-p (&optional root)
   "Return non-nil if ROOT looks like an elisp package.
-ROOT defaults to `approximate-project-root'."
-  (and (builder-elisp-package--main-file (or root (approximate-project-root))) t))
+ROOT defaults to `builder--project-root'."
+  (and (builder-elisp-package--main-file (or root (builder--project-root))) t))
 
 (defun builder-elisp-package--pkg-file (root)
   "Return absolute path to <NAME>-pkg.el under ROOT, or nil if absent.
@@ -367,7 +366,7 @@ elpa directory)."
 
 ;;;###autoload
 (defun builder-elisp-package-test ()
-  "Run ert tests for the elisp package at `approximate-project-root'.
+  "Run ert tests for the elisp package at `builder--project-root'.
 Loads package sources and any test/test-*.el or test/*-test.el files,
 then runs ert.  In batch mode exits with the test status; otherwise
 opens the *ert* selector."
@@ -840,7 +839,7 @@ are not included.  The tarball lands in <root>/build/packages/."
 (defun builder-elisp-package-clean ()
   "Remove build artifacts (build/, .cache/, *.elc) for the elisp package at point."
   (interactive)
-  (let ((root (file-name-as-directory (approximate-project-root))))
+  (let ((root (file-name-as-directory (builder--project-root))))
     (seq-do (lambda (it)
               (when (file-directory-p it)
                 (delete-directory it t)
@@ -856,15 +855,15 @@ are not included.  The tarball lands in <root>/build/packages/."
 ;;;###autoload
 (defun builder-elisp-package-reload (&optional directory)
   "Reload the Emacs Lisp package in DIRECTORY into the current Emacs session.
-DIRECTORY defaults to `approximate-project-root' or `default-directory'.
+DIRECTORY defaults to `builder--project-root' or `default-directory'.
 Adds package directories to `load-path', loads declared dependencies,
 reloads all package source files into the running Emacs process, and provides
 the package feature."
   (interactive
    (list (if current-prefix-arg
              (read-directory-name "Reload package in directory: ")
-           (or (approximate-project-root) default-directory))))
-  (pcase-let* ((target-dir (expand-file-name (or directory (approximate-project-root) default-directory)))
+           (or (builder--project-root) default-directory))))
+  (pcase-let* ((target-dir (expand-file-name (or directory (builder--project-root) default-directory)))
                (`(,root ,name ,main-file) (builder-elisp-package--resolve target-dir))
                (source-files (builder-elisp-package--source-files root))
                (dirs (builder-elisp-package-directories root name)))

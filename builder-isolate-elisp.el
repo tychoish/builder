@@ -27,6 +27,8 @@
 
 (declare-function alert "alert" (message &rest args))
 (declare-function async-start-process "async" (name program finish-func &rest program-args))
+(declare-function builder--buffer-name-function "builder-core" (name))
+(declare-function builder--project-root "builder-core" ())
 (declare-function comp-el-to-eln-filename "comp-run" (filename &optional base-dir))
 (declare-function sprite-name "sprite-daemon")
 (defvar byte-compile-warnings)
@@ -52,7 +54,7 @@ With Cask: uses the \"-ci-cask\" image variant and runs
 Without Cask: uses the \"-ci\" image variant matching .github/workflows/test.yml
 and runs emacs in --fg-daemon mode with builder-emacs-conf-run-ci-tests."
   (interactive)
-  (let* ((root (file-name-as-directory (approximate-project-root)))
+  (let* ((root (file-name-as-directory (builder--project-root)))
          (project-name (file-name-nondirectory (directory-file-name root)))
          (has-cask (file-regular-p (f-join root "Cask")))
          (image (if has-cask
@@ -70,7 +72,7 @@ and runs emacs in --fg-daemon mode with builder-emacs-conf-run-ci-tests."
     (compilation-start
      command
      'compilation-mode
-     (compile-buffer-name buf-name))))
+     (builder--buffer-name-function buf-name))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -124,7 +126,7 @@ instead of the caller.  For agent skills via emacsclient:
     (compilation-start
      command
      'compilation-mode
-     (compile-buffer-name "*dot-emacs-ci-tests*"))))
+     (builder--buffer-name-function "*dot-emacs-ci-tests*"))))
 
 ;;;###autoload
 (defun builder-emacs-conf-clean-elc (&optional directory)
@@ -506,7 +508,7 @@ when non-nil.  Returns :status, :total, :passed, :failed, :skipped and
 Calls CALLBACK with the same report plist as
 `builder-emacs-conf-package-test-report' without blocking the event loop."
   (let ((root (file-name-as-directory
-               (expand-file-name (or root (approximate-project-root)))))
+               (expand-file-name (or root (builder--project-root)))))
         (start (float-time)))
     (builder-emacs-conf--fast-batch-eval-async
      (list 'builder-emacs-conf--do-package-test-report
@@ -524,10 +526,10 @@ Returns a plist: :status (\"ok\", \"failed\" or \"error\"), :root,
 :total, :passed, :failed, :skipped, :failing (vector of :name and
 :condition plists), :error and :elapsed_ms.  SELECTOR is a test-name
 regexp, PREFIX a name prefix and GLOB a wildcard pattern; all narrow the
-run.  ROOT defaults to `approximate-project-root'.  The child starts
+run.  ROOT defaults to `builder--project-root'.  The child starts
 without `package-initialize', see `builder-emacs-conf--fast-batch-eval'."
   (let* ((root (file-name-as-directory
-                (expand-file-name (or root (approximate-project-root)))))
+                (expand-file-name (or root (builder--project-root)))))
          (start (float-time))
          (result (builder-emacs-conf--fast-batch-eval
                   (list 'builder-emacs-conf--do-package-test-report
@@ -1024,7 +1026,7 @@ Maps each KIND symbol to (DO-FN . LOG-BUFFER-NAME).")
 (defun builder-emacs-conf--resolve-check-target (kind target)
   "Resolve TARGET path for KIND (`byte-compile', `load', or `package-test')."
   (if (eq kind 'package-test)
-      (expand-file-name (or target (approximate-project-root)))
+      (expand-file-name (or target (builder--project-root)))
     (expand-file-name target user-emacs-directory)))
 
 ;;;###autoload
@@ -1087,7 +1089,7 @@ Returns t if FILE loaded without error; any error is left in
 ;;;###autoload
 (defun builder-emacs-conf-elisp-package-test-isolated (&optional root)
   "Run ERT tests for the elisp package at ROOT in an isolated subprocess.
-ROOT defaults to `approximate-project-root'.  Use this instead of
+ROOT defaults to `builder--project-root'.  Use this instead of
 `builder-elisp-package-test'; see the isolation note above
 `builder-emacs-conf--do-byte-compile-check' for what that catches.
 
@@ -1125,13 +1127,13 @@ responds.  SPRITE names the sprite instance to use."
 ;;;###autoload
 (cl-defun builder-emacs-conf-sprite-test-check (&optional root &key sprite callback)
   "Run ERT tests for the elisp package at ROOT in a persistent sprite.
-ROOT defaults to `approximate-project-root'.  Use to rule out this
+ROOT defaults to `builder--project-root'.  Use to rule out this
 session's own state as the cause of a test failure; see
 `builder-emacs-conf-sprite-eval'.  Returns a `sprite-direct-promise'
 immediately; without CALLBACK, pass/fail is reported with `alert' and
 the ERT summary is left in `*builder-test-check-log*' once the sprite
 responds.  SPRITE names the sprite instance to use."
-  (interactive (list (approximate-project-root)))
+  (interactive (list (builder--project-root)))
   (builder-isolated-check 'package-test root 'sprite :sprite sprite :callback callback))
 
 (defalias 'builder-isolate--do-byte-compile-check #'builder-emacs-conf--do-byte-compile-check)
