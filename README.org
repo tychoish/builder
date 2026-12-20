@@ -175,6 +175,22 @@ Emacs Lisp packages:
 - =doc_generate_api=: Scaffolds or regenerates =docs/api.org= with
   =org-docsgen=.
 
+Task-augmented execution (when =mcpkit-enable-tasks= is non-nil and the caller
+negotiates MCP =2026-07-28= with =io.modelcontextprotocol/tasks=):
+- =builder_run_tests=, =elisp_validate=, and =elisp_preflight= (when
+  =:isolated t=) opt in with =:task-support= so task-capable clients receive a
+  =CreateTaskResult= handle immediately, can issue other tool calls while the
+  child Emacs batch process runs, and can poll (=tasks/get=) or cancel
+  (=tasks/cancel=) safely.
+- Cancellation terminates only the task's owned child process (and skips
+  launching phase-2 tests if =elisp_validate= is cancelled during preflight);
+  lint and test failures still complete with =:status "failed"= and
+  =isError: false= matching ordinary synchronous calls.
+- Requires an active =Mcp-Session-Id= session (unless
+  =mcpkit-task-allow-stateless-localhost= is enabled) and keeps task state in
+  memory only across a single daemon lifetime.  Non-task clients and calls
+  without task negotiation continue receiving unchanged synchronous responses.
+
 ELPAish (registered only when =elpaish-ops= is installed; a separate =elpaish=
 service, ELPAish itself stays optional and is loaded on first call):
 - =elpaish_status=: per-recipe commit delta against the last build; local only,

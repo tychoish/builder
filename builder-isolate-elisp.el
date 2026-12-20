@@ -367,7 +367,8 @@ value is written to RESULT-FILE."
     (error (list :status "error" :error (error-message-string read-error)))))
 
 (defun builder-emacs-conf--fast-batch-eval-async (form callback)
-  "Evaluate FORM in a fresh batch process, passing its result to CALLBACK."
+  "Evaluate FORM in a fresh batch process, passing its result to CALLBACK.
+Return the child process object, or nil if spawning failed."
   (let ((result-file (make-temp-file "builder-fast-result-"))
         (buffer (generate-new-buffer " *builder-fast-batch*"))
         (finished nil))
@@ -392,7 +393,8 @@ value is written to RESULT-FILE."
       (error
        (when (buffer-live-p buffer) (kill-buffer buffer))
        (when (file-exists-p result-file) (delete-file result-file))
-       (funcall callback (list :status "error" :error (error-message-string err)))))))
+       (funcall callback (list :status "error" :error (error-message-string err)))
+       nil))))
 
 (defun builder-emacs-conf--fast-batch-eval (form)
   "Evaluate FORM in a minimal `emacs -Q --batch' subprocess; return its value.
@@ -506,7 +508,8 @@ when non-nil.  Returns :status, :total, :passed, :failed, :skipped and
 (cl-defun builder-emacs-conf-package-test-report-async (callback &optional root &key selector prefix glob)
   "Run the elisp package at ROOT's ERT tests asynchronously.
 Calls CALLBACK with the same report plist as
-`builder-emacs-conf-package-test-report' without blocking the event loop."
+`builder-emacs-conf-package-test-report' without blocking the event loop.
+Return the child process object, or nil if spawning failed."
   (let ((root (file-name-as-directory
                (expand-file-name (or root (builder--project-root)))))
         (start (float-time)))

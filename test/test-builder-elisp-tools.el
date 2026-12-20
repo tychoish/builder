@@ -585,5 +585,262 @@
     (should (string-match-p "builder-core" (map-elt table "builder-core")))
     (should (equal (seq-map #'car table) (sort (seq-map #'car table) #'string<)))))
 
+;;; Task-Augmented Builder MCP Tests
+
+(defun builder-tools-test--http-post (port body-plist &optional session-id)
+  "Send JSON-RPC BODY-PLIST to localhost:PORT/mcp with optional SESSION-ID."
+  (require 'url)
+  (let* ((url-request-method "POST")
+         (url-request-extra-headers
+          (delq nil
+                (list '("Content-Type" . "application/json; charset=utf-8")
+                      (when session-id (cons "Mcp-Session-Id" session-id)))))
+         (url-request-data
+          (encode-coding-string (mcpkit--serialize-response body-plist) 'utf-8))
+         (buf (url-retrieve-synchronously
+               (format "http://127.0.0.1:%d/mcp" port) t t 10)))
+    (unless buf (error "No HTTP response from localhost:%d" port))
+    (unwind-protect
+        (with-current-buffer buf
+          (goto-char (point-min))
+          (let ((sid (when (re-search-forward "^Mcp-Session-Id:[[:space:]]*\\([^\r\n]+\\)" nil t)
+                       (string-trim (match-string 1)))))
+            (goto-char (point-min))
+            (re-search-forward "\r?\n\r?\n")
+            (list :session sid
+                  :body (mcpkit--parse-request
+                         (buffer-substring-no-properties (point) (point-max))))))
+      (kill-buffer buf))))
+
+(defmacro builder-tools-test--with-mcp-tasks (&rest body)
+  "Run BODY against an isolated `mcpkit' HTTP server hosting `builder'."
+  (declare (indent 0))
+  `(progn
+     (skip-unless (boundp 'mcpkit-enable-tasks))
+     (let ((mcpkit-enable-tasks t)
+           (mcpkit--active-services nil)
+           (mcpkit--active-server nil)
+           (mcpkit--active-port nil)
+           (mcpkit--sessions (make-hash-table :test #'equal))
+           (mcpkit-tasks--default-store (mcpkit-tasks-make-store)))
+       (unwind-protect
+           (progn
+             (mcpkit-start-service 'builder :port t :on-collision 'namespace)
+             ,@body)
+         (mcpkit-stop-all-services)
+         (mcpkit-tasks-shutdown mcpkit-tasks--default-store)))))
+
+(ert-deftest builder-test/mcp-tasks-success-failure-and-concurrent-http ()
+  "Builder task calls yield handle, preserve isError=false, and overlap."
+  (builder-tools-test--with-dir base
+    (let ((ok-root (expand-file-name "okpkg/" base))
+          (bad-root (expand-file-name "badpkg/" base)))
+      (builder-tools-test--package ok-root "okpkg")
+      (builder-tools-test--write
+       (expand-file-name "test/test-okpkg.el" ok-root)
+       "(require 'ert)\n(require 'okpkg)\n(ert-deftest okpkg-t () (should (= (okpkg-fn) 1)))\n")
+      (builder-tools-test--package bad-root "badpkg")
+      (builder-tools-test--write
+       (expand-file-name "test/test-badpkg.el" bad-root)
+       "(require 'ert)\n(require 'badpkg)\n(ert-deftest badpkg-t () (should (= (badpkg-fn) 2)))\n")
+      (builder-tools-test--with-mcp-tasks
+        (let* ((port (mcpkit-active-port))
+               (init (builder-tools-test--http-post
+                      port
+                      '(:jsonrpc "2.0" :id 1 :method "initialize"
+                        :params (:protocolVersion "2026-07-28"
+                                 :capabilities (:extensions (:io.modelcontextprotocol/tasks ()))))))
+               (sid (plist-get init :session))
+               ;; 1. Non-isolated elisp_preflight runs synchronously (no task handle)
+               (sync-pre (builder-tools-test--http-post
+                          port
+                          `(:jsonrpc "2.0" :id 2 :method "tools/call"
+                            :params (:name "builder__elisp_preflight"
+                                     :arguments (:directory ,ok-root :isolated :json-false :tools ["parens"])))
+                          sid))
+               ;; 2. Isolated elisp_preflight returns task handle
+               (iso-pre (builder-tools-test--http-post
+                         port
+                         `(:jsonrpc "2.0" :id 3 :method "tools/call"
+                           :params (:name "builder__elisp_preflight"
+                                    :arguments (:directory ,ok-root :isolated t :tools ["parens"])))
+                         sid))
+               ;; 3. Concurrent builder_run_tests (failing) + elisp_validate (passing)
+               (run-bad (builder-tools-test--http-post
+                         port
+                         `(:jsonrpc "2.0" :id 4 :method "tools/call"
+                           :params (:name "builder__builder_run_tests"
+                                    :arguments (:root ,bad-root)))
+                         sid))
+               (val-ok (builder-tools-test--http-post
+                        port
+                        `(:jsonrpc "2.0" :id 5 :method "tools/call"
+                          :params (:name "builder__elisp_validate"
+                                   :arguments (:directory ,ok-root :strict :json-false)))
+                        sid)))
+          (should (equal (plist-get (plist-get (plist-get sync-pre :body) :result) :resultType)
+                         "complete"))
+          (should (equal (plist-get (plist-get (plist-get iso-pre :body) :result) :resultType)
+                         "task"))
+          (let ((tid-pre (plist-get (plist-get (plist-get iso-pre :body) :result) :taskId))
+                (tid-bad (plist-get (plist-get (plist-get run-bad :body) :result) :taskId))
+                (tid-val (plist-get (plist-get (plist-get val-ok :body) :result) :taskId)))
+            (should (stringp tid-pre))
+            (should (stringp tid-bad))
+            (should (stringp tid-val))
+            ;; Second normal HTTP call succeeds immediately while tasks run
+            (let* ((ping (builder-tools-test--http-post
+                          port
+                          `(:jsonrpc "2.0" :id 6 :method "tools/call"
+                            :params (:name "builder__builder_check_parens"
+                                     :arguments (:file ,(expand-file-name "okpkg.el" ok-root))))
+                          sid))
+                   (ping-res (plist-get (plist-get ping :body) :result)))
+              (should (plist-member ping-res :isError))
+              (should-not (plist-get ping-res :isError)))
+            ;; Wait for all three tasks and check structured payloads + isError=false
+            (let* ((ack-pre (plist-get (plist-get (builder-tools-test--http-post
+                                                   port
+                                                   `(:jsonrpc "2.0" :id 7 :method "tasks/get"
+                                                     :params (:taskId ,tid-pre :wait t))
+                                                   sid)
+                                                  :body)
+                                       :result))
+                   (ack-bad (plist-get (plist-get (builder-tools-test--http-post
+                                                   port
+                                                   `(:jsonrpc "2.0" :id 8 :method "tasks/get"
+                                                     :params (:taskId ,tid-bad :wait t))
+                                                   sid)
+                                                  :body)
+                                       :result))
+                   (ack-val (plist-get (plist-get (builder-tools-test--http-post
+                                                   port
+                                                   `(:jsonrpc "2.0" :id 9 :method "tasks/get"
+                                                     :params (:taskId ,tid-val :wait t))
+                                                   sid)
+                                                  :body)
+                                       :result)))
+              (should (equal (plist-get ack-pre :status) "completed"))
+              (should (plist-member (plist-get ack-pre :result) :isError))
+              (should-not (plist-get (plist-get ack-pre :result) :isError))
+              (should (equal (plist-get ack-bad :status) "completed"))
+              (should (plist-member (plist-get ack-bad :result) :isError))
+              (should-not (plist-get (plist-get ack-bad :result) :isError))
+              (let ((bad-text (plist-get (aref (plist-get (plist-get ack-bad :result) :content) 0)
+                                         :text)))
+                (should (string-match-p ":status \"failed\"" bad-text)))
+              (should (equal (plist-get ack-val :status) "completed"))
+              (should (plist-member (plist-get ack-val :result) :isError))
+              (should-not (plist-get (plist-get ack-val :result) :isError)))))))))
+
+(ert-deftest builder-test/mcp-tasks-spawn-failure-and-cancellation ()
+  "Task spawn failures report clean payloads and cancellation kills only own child."
+  (builder-tools-test--with-dir base
+    (let ((slow-root (expand-file-name "slowpkg/" base)))
+      (builder-tools-test--package slow-root "slowpkg")
+      (builder-tools-test--write
+       (expand-file-name "test/test-slowpkg.el" slow-root)
+       "(require 'ert)\n(ert-deftest slowpkg-t () (sleep-for 5) (should t))\n")
+      (builder-tools-test--with-mcp-tasks
+        (let* ((port (mcpkit-active-port))
+               (init (builder-tools-test--http-post
+                      port
+                      '(:jsonrpc "2.0" :id 1 :method "initialize"
+                        :params (:protocolVersion "2026-07-28"
+                                 :capabilities (:extensions (:io.modelcontextprotocol/tasks ()))))))
+               (sid (plist-get init :session)))
+          ;; 1. Spawn failure completes task with error status payload
+          (cl-letf (((symbol-function 'builder-emacs-conf--emacs-program)
+                     (lambda () "/nonexistent-builder-emacs-binary")))
+            (let* ((call (builder-tools-test--http-post
+                          port
+                          `(:jsonrpc "2.0" :id 2 :method "tools/call"
+                            :params (:name "builder__builder_run_tests"
+                                     :arguments (:root ,slow-root)))
+                          sid))
+                   (tid (plist-get (plist-get (plist-get call :body) :result) :taskId))
+                   (ack (plist-get (plist-get (builder-tools-test--http-post
+                                               port
+                                               `(:jsonrpc "2.0" :id 3 :method "tasks/get"
+                                                 :params (:taskId ,tid :wait t))
+                                               sid)
+                                              :body)
+                                   :result)))
+              (should (equal (plist-get ack :status) "completed"))
+              (should (string-match-p ":status \"error\""
+                                      (plist-get (aref (plist-get (plist-get ack :result) :content) 0)
+                                                 :text)))))
+          ;; 2. Cancel builder_run_tests kills owned child process
+          (let* ((spawned nil)
+                 (orig-async (symbol-function 'builder-emacs-conf--fast-batch-eval-async)))
+            (cl-letf (((symbol-function 'builder-emacs-conf--fast-batch-eval-async)
+                       (lambda (form cb)
+                         (let ((p (funcall orig-async form cb)))
+                           (push p spawned)
+                           p))))
+              (let* ((call (builder-tools-test--http-post
+                            port
+                            `(:jsonrpc "2.0" :id 4 :method "tools/call"
+                              :params (:name "builder__builder_run_tests"
+                                       :arguments (:root ,slow-root)))
+                            sid))
+                     (tid (plist-get (plist-get (plist-get call :body) :result) :taskId))
+                     (proc (car spawned)))
+                (should (processp proc))
+                (should (process-live-p proc))
+                (let ((cancel-ack (plist-get
+                                   (plist-get
+                                    (builder-tools-test--http-post
+                                     port
+                                     `(:jsonrpc "2.0" :id 5 :method "tasks/cancel"
+                                       :params (:taskId ,tid))
+                                     sid)
+                                    :body)
+                                   :result)))
+                  (should (equal (plist-get cancel-ack :status) "cancelled"))
+                  (accept-process-output nil 0.1)
+                  (should-not (process-live-p proc))))))
+          ;; 3. Cancel elisp_validate during phase 1 skips phase 2 tests
+          (let ((phase2-called nil)
+                (spawned nil)
+                (orig-async (symbol-function 'builder-emacs-conf--fast-batch-eval-async)))
+            (cl-letf (((symbol-function 'builder-emacs-conf--fast-batch-eval-async)
+                       (lambda (_form cb)
+                         (let ((p (make-process :name "mock-preflight"
+                                                :command '("sleep" "5")
+                                                :noquery t
+                                                :sentinel (lambda (_proc _ev)
+                                                            (funcall cb '(:status "ok"))))))
+                           (push p spawned)
+                           p)))
+                      ((symbol-function 'builder-emacs-conf-package-test-report-async)
+                       (lambda (&rest _)
+                         (setq phase2-called t)
+                         nil)))
+              (let* ((call (builder-tools-test--http-post
+                            port
+                            `(:jsonrpc "2.0" :id 6 :method "tools/call"
+                              :params (:name "builder__elisp_validate"
+                                       :arguments (:directory ,slow-root)))
+                            sid))
+                     (tid (plist-get (plist-get (plist-get call :body) :result) :taskId))
+                     (proc (car spawned)))
+                (should (processp proc))
+                (should (process-live-p proc))
+                (let ((cancel-ack (plist-get
+                                   (plist-get
+                                    (builder-tools-test--http-post
+                                     port
+                                     `(:jsonrpc "2.0" :id 7 :method "tasks/cancel"
+                                       :params (:taskId ,tid))
+                                     sid)
+                                    :body)
+                                   :result)))
+                  (should (equal (plist-get cancel-ack :status) "cancelled"))
+                  (accept-process-output nil 0.1)
+                  (should-not (process-live-p proc))
+                  (should-not phase2-called)))
+              (ignore orig-async))))))))
+
 (provide 'test-builder-elisp-tools)
 ;;; test-builder-elisp-tools.el ends here
