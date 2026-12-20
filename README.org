@@ -186,6 +186,26 @@ redirects there through =mcpkit-tool-aliases=.
 
 Worktrees named =<repo>/.wt/<topic>= are recognized as the package =<repo>=.
 
+* Optional ELPA release integration
+
+=builder-elisp-release= composes repository CI with ELPAish rebuild and
+arch upgrade steps. It requires an agent-shell-workflow version providing
+=agent-shell-workflow-multi-repo-run=; normal builder use does not load
+this integration or require ASW, ELPAish, or arch.
+
+Load =builder-elisp-release= and call =builder-elisp-release-run= with
+=:tag=, =:group=, or =:repos= and optional =:commit-mode=, =:poll-interval=,
+=:max-ci-rounds= and =:elpaish-stream= (default =snapshot=). The existing
+ASW =agent-shell-workflow-multi-package-run= command forwards these options.
+Post-CI choices preserve local rebuild and refresh, remote workflow polling
+and refresh, direct upgrade, and skip. An active arch plan is extended when
+possible. Completion records handing work to arch, rather than waiting
+for package installation. Errors block the run; quit or explicit workflow
+cancellation stops polling and makes pending callbacks inert.
+
+Release integration tests need ASW on =load-path=. They mock all release
+backends and require no network or package installation.
+
 * License
 :PROPERTIES:
 :CUSTOM_ID: license
