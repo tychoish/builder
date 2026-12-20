@@ -24,6 +24,7 @@
 ;;; Code:
 
 (require 'compile)
+(require 'map)
 (require 'seq)
 (require 'subr-x)
 (require 'cl-lib)
@@ -61,21 +62,22 @@
                   :required [])
   (let* ((dir (or (plist-get args :directory) default-directory))
          (cmd (plist-get args :command))
-         (table (builder--get-candidates dir cmd))
-         (tasks nil))
+         (table (builder--get-candidates dir cmd)))
     (when (hash-table-p table)
-      (maphash
-       (lambda (_name cand)
-         (push (list :id (when-let* ((id (builder-candidate-id cand))) (symbol-name id))
-                     :action (when-let* ((act (builder-candidate-action cand))) (symbol-name act))
-                     :name (builder-candidate-name cand)
-                     :command (or (builder-candidate-command cand) (builder-candidate-name cand))
-                     :directory (or (builder-candidate-directory cand) dir)
-                     :priority (builder-candidate-priority cand)
-                     :annotation (or (builder-candidate-annotation cand) ""))
-               tasks))
-       table))
-    (seq-sort-by (lambda (t-item) (plist-get t-item :priority)) #'< tasks)))
+      (thread-last (map-values table)
+                   (seq-map
+                    (lambda (cand)
+                      (list :id (when-let* ((id (builder-candidate-id cand)))
+                                  (symbol-name id))
+                            :action (when-let* ((act (builder-candidate-action cand)))
+                                      (symbol-name act))
+                            :name (builder-candidate-name cand)
+                            :command (or (builder-candidate-command cand)
+                                         (builder-candidate-name cand))
+                            :directory (or (builder-candidate-directory cand) dir)
+                            :priority (builder-candidate-priority cand)
+                            :annotation (or (builder-candidate-annotation cand) ""))))
+                   (seq-sort-by (lambda (t-item) (plist-get t-item :priority)) #'<)))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Tool 2: run_task
