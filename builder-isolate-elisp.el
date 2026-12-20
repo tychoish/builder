@@ -304,17 +304,11 @@ result -- e.g. FORM signaled outside its own `condition-case', as the
 
 ;;;; Fast subprocess transport -- no `package-initialize'
 
-(defun builder-emacs-conf--fast-batch-eval (form)
-  "Evaluate FORM in a minimal `emacs -Q --batch' subprocess; return its value.
-Unlike `builder-emacs-conf--isolated-batch-eval', the child does not run
-`package-initialize' (about 0.5s of startup): it is handed this session's
-`load-path' instead, so every installed package can be required but none
-is activated.  `builder-isolate-elisp' is loaded first, so FORM may call
-the `builder-emacs-conf--do-*' functions.  The value crosses via a scratch
-file; if the child never wrote one, return (:status \"error\" :error OUTPUT)."
-  (let* ((result-file (make-temp-file "builder-fast-result-"))
-         (buf (generate-new-buffer " *builder-fast-batch*"))
-         (builder-dir (builder-emacs-conf--builder-library-dir))
+(defun builder-emacs-conf--fast-batch-args (result-file form)
+  "Return CLI arguments for a fast `emacs -Q --batch' subprocess.
+FORM is evaluated with `builder-isolate-elisp' loaded and its `prin1'
+value is written to RESULT-FILE."
+  (let* ((builder-dir (builder-emacs-conf--builder-library-dir))
          (child-load-path
           (if builder-dir
               (cons builder-dir
@@ -323,21 +317,69 @@ file; if the child never wrote one, return (:status \"error\" :error OUTPUT)."
                                        (string-match-p "/elpa/builder-[0-9]" dir)))
                                 load-path))
             load-path)))
+    (list "--batch" "-Q"
+          "--eval" (format "(setq load-path '%S)" child-load-path)
+          "--eval" "(require 'builder-isolate-elisp)"
+          "--eval" (format "(with-temp-file %S (prin1 %S (current-buffer)))"
+                           result-file form))))
+
+(defun builder-emacs-conf--fast-batch-read-result (result-file buffer)
+  "Read the fast batch result from RESULT-FILE or error output in BUFFER."
+  (condition-case read-error
+      (let ((size (file-attribute-size (file-attributes result-file))))
+        (if (and size (> size 0))
+            (with-temp-buffer
+              (insert-file-contents result-file)
+              (read (current-buffer)))
+          (list :status "error"
+                :error (with-current-buffer buffer
+                         (string-trim (buffer-string))))))
+    (error (list :status "error" :error (error-message-string read-error)))))
+
+(defun builder-emacs-conf--fast-batch-eval-async (form callback)
+  "Evaluate FORM in a fresh batch process, passing its result to CALLBACK."
+  (let ((result-file (make-temp-file "builder-fast-result-"))
+        (buffer (generate-new-buffer " *builder-fast-batch*"))
+        (finished nil))
+    (condition-case err
+        (make-process
+         :name "builder-fast-batch" :buffer buffer :noquery t
+         :connection-type 'pipe
+         :command (cons (builder-emacs-conf--emacs-program)
+                        (builder-emacs-conf--fast-batch-args result-file form))
+         :sentinel
+         (lambda (process _event)
+           (when (and (not finished)
+                      (memq (process-status process) '(exit signal)))
+             (setq finished t)
+             (let ((result
+                    (unwind-protect
+                        (builder-emacs-conf--fast-batch-read-result
+                         result-file buffer)
+                      (when (buffer-live-p buffer) (kill-buffer buffer))
+                      (when (file-exists-p result-file) (delete-file result-file)))))
+               (funcall callback result)))))
+      (error
+       (when (buffer-live-p buffer) (kill-buffer buffer))
+       (when (file-exists-p result-file) (delete-file result-file))
+       (funcall callback (list :status "error" :error (error-message-string err)))))))
+
+(defun builder-emacs-conf--fast-batch-eval (form)
+  "Evaluate FORM in a minimal `emacs -Q --batch' subprocess; return its value.
+Unlike `builder-emacs-conf--isolated-batch-eval', the child does not run
+`package-initialize' (about 0.5s of startup): it is handed this session's
+`load-path' instead, so every installed package can be required but none
+is activated.  `builder-isolate-elisp' is loaded first, so FORM may call
+the `builder-emacs-conf--do-*' functions.  The value crosses via a scratch
+file; if the child never wrote one, return (:status \"error\" :error OUTPUT)."
+  (let ((result-file (make-temp-file "builder-fast-result-"))
+        (buf (generate-new-buffer " *builder-fast-batch*")))
     (unwind-protect
         (progn
-          (call-process (builder-emacs-conf--emacs-program) nil buf nil
-                        "--batch" "-Q"
-                        "--eval" (format "(setq load-path '%S)" child-load-path)
-                        "--eval" "(require 'builder-isolate-elisp)"
-                        "--eval" (format "(with-temp-file %S (prin1 %S (current-buffer)))"
-                                         result-file form))
-          (if (> (file-attribute-size (file-attributes result-file)) 0)
-              (with-temp-buffer
-                (insert-file-contents result-file)
-                (read (current-buffer)))
-            (list :status "error"
-                  :error (with-current-buffer buf (string-trim (buffer-string))))))
-      (kill-buffer buf)
+          (apply #'call-process (builder-emacs-conf--emacs-program) nil buf nil
+                 (builder-emacs-conf--fast-batch-args result-file form))
+          (builder-emacs-conf--fast-batch-read-result result-file buf))
+      (when (buffer-live-p buf) (kill-buffer buf))
       (when (file-exists-p result-file)
         (delete-file result-file)))))
 
@@ -430,6 +472,22 @@ when non-nil.  Returns :status, :total, :passed, :failed, :skipped and
               :skipped (ert-stats-skipped stats)
               :failing (vconcat (nreverse failing))
               :error (and (null tests) "no tests matched"))))))
+
+(cl-defun builder-emacs-conf-package-test-report-async (callback &optional root &key selector prefix glob)
+  "Run the elisp package at ROOT's ERT tests asynchronously.
+Calls CALLBACK with the same report plist as
+`builder-emacs-conf-package-test-report' without blocking the event loop."
+  (let ((root (file-name-as-directory
+               (expand-file-name (or root (approximate-project-root)))))
+        (start (float-time)))
+    (builder-emacs-conf--fast-batch-eval-async
+     (list 'builder-emacs-conf--do-package-test-report
+           root selector prefix glob)
+     (lambda (result)
+       (funcall callback
+                (append (list :root root) result
+                        (list :elapsed_ms
+                              (round (* 1000 (- (float-time) start))))))))))
 
 ;;;###autoload
 (cl-defun builder-emacs-conf-package-test-report (&optional root &key selector prefix glob)

@@ -272,33 +272,27 @@
 ;; Tool 8: builder_run_tests / run_tests
 
 (mcpkit-register-tool 'builder_run_tests 'builder
-  :description "Run ERT tests. With `root' (alias `directory'), load that package and run its tests in a fast isolated subprocess, returning structured results: status, total, passed, failed, skipped and the failing tests with their conditions. `selector' is then a test-name regexp; `prefix' and `glob' narrow it further. Without a root, run an ERT selector form in the live Emacs."
+  :description "Run package ERT tests in an isolated subprocess. `root' (or `directory') defaults to the daemon's default-directory. `selector' is a test-name regexp; `prefix' and `glob' narrow it further. Returns structured counts and failing tests."
   :input-schema '(:type "object"
                   :properties (:root (:type "string" :description "Package directory to test in an isolated subprocess")
                                :directory (:type "string" :description "Alias for root")
-                               :selector (:type "string" :description "With root: test-name regexp. Without: ERT selector form")
-                               :prefix (:type "string" :description "Only tests whose name starts with this (root only)")
-                               :glob (:type "string" :description "Only tests whose name matches this wildcard (root only)"))
+                               :selector (:type "string" :description "Test-name regexp")
+                               :prefix (:type "string" :description "Only tests whose name starts with this")
+                               :glob (:type "string" :description "Only tests whose name matches this wildcard"))
                   :required [])
+  :async t
   (let* ((root (or (plist-get args :root) (plist-get args :directory)))
-         (selector (plist-get args :selector)))
-    (if (and root (not (string-empty-p root)))
-        (let ((report (builder-emacs-conf-package-test-report
-                       root :selector selector
-                       :prefix (plist-get args :prefix)
-                       :glob (plist-get args :glob))))
-          (append (list :success (if (equal (plist-get report :status) "ok") t :json-false))
-                  report))
-      (let* ((sel (if selector (read selector) t))
-             (stats (ert sel))
-             (total (ert-stats-total stats))
-             (passed (ert-stats-completed-expected stats))
-             (unexpected (ert-stats-completed-unexpected stats)))
-        (list :selector (format "%s" sel)
-              :status (if (zerop unexpected) "ok" "failed")
-              :total total
-              :passed passed
-              :failed unexpected)))))
+         (dir (if (and root (not (string-empty-p root))) root default-directory)))
+    (builder-emacs-conf-package-test-report-async
+     (lambda (report)
+       (funcall done nil
+                (append (list :success (if (equal (plist-get report :status) "ok")
+                                           t :json-false))
+                        report)))
+     dir
+     :selector (plist-get args :selector)
+     :prefix (plist-get args :prefix)
+     :glob (plist-get args :glob))))
 
 (when (fboundp (quote mcpkit-register-tool-alias))
   (mcpkit-register-tool-alias "run_tests" "builder_run_tests"))
@@ -366,18 +360,21 @@ JSON false arrives as `:json-false'."
                                :isolated (:type "boolean" :description "Run in a fresh emacs subprocess (default false)")
                                :strict (:type "boolean" :description "Treat all byte-compile warnings including free-vars and docstrings-wide as errors (default false)"))
                   :required [])
+  :async t
   (require 'builder-elisp-check)
   (let ((dir (builder-mcp--directory args))
         (files (builder-mcp--list (plist-get args :files)))
         (tools (mapcar #'intern (builder-mcp--list (plist-get args :tools))))
         (strict (builder-mcp--flag args :strict nil)))
     (if (builder-mcp--flag args :isolated nil)
-        (builder-emacs-conf--fast-batch-eval
+        (builder-emacs-conf--fast-batch-eval-async
          `(progn (require 'builder-elisp-check)
                  (let ((builder-elisp-check-use-cache nil))
-                   (builder-elisp-check-package ,dir :files ',files :tools ',tools :strict ,strict))))
+                   (builder-elisp-check-package ,dir :files ',files :tools ',tools :strict ,strict)))
+         (lambda (result) (funcall done nil result)))
       (let ((builder-elisp-check-use-cache (builder-mcp--flag args :cache t)))
-        (builder-elisp-check-package dir :files files :tools tools :strict strict)))))
+        (funcall done nil
+                 (builder-elisp-check-package dir :files files :tools tools :strict strict))))))
 
 (mcpkit-register-tool 'elisp_validate 'builder
   :description "Pre-commit CI validation gate for an Elisp package or Emacs config in one call: runs isolated strict preflight (check-parens, byte-compile with free-vars/docstrings-wide matching CI fail-on-warning, and static checks including all-line docstring widths and test-file load-path hygiene) plus isolated ERT tests. Returns structured status, preflight findings, and test counts/failures."
@@ -387,6 +384,7 @@ JSON false arrives as `:json-false'."
                                :selector (:type "string" :description "Optional ERT test-name regexp to narrow tests")
                                :strict (:type "boolean" :description "Override CI fail-on-warning detection (defaults to CI workflow setting, or true)"))
                   :required [])
+  :async t
   (require 'builder-elisp-check)
   (let* ((start (float-time))
          (dir (file-name-as-directory (expand-file-name (builder-mcp--directory args))))
@@ -394,26 +392,28 @@ JSON false arrives as `:json-false'."
          (strict (if (plist-member args :strict)
                      (builder-mcp--flag args :strict t)
                    (builder-elisp-check--ci-fail-on-warning-p dir)))
-         (preflight (builder-emacs-conf--fast-batch-eval
-                     `(progn (require 'builder-elisp-check)
-                             (let ((builder-elisp-check-use-cache nil))
-                               (builder-elisp-check-package ,dir
-                                                            :tools '(parens compile static)
-                                                            :strict ,strict)))))
-         (tests (when run-tests
-                  (builder-emacs-conf-package-test-report
-                   dir :selector (plist-get args :selector))))
-         (preflight-ok (equal (plist-get preflight :status) "ok"))
-         (tests-ok (or (not run-tests)
-                       (equal (plist-get tests :status) "ok")))
-         (ok (and preflight-ok tests-ok)))
-    (list :status (if ok "ok" "failed")
-          :success (if ok t :json-false)
-          :root dir
-          :strict (if strict t :json-false)
-          :preflight preflight
-          :tests tests
-          :elapsed_ms (round (* 1000 (- (float-time) start))))))
+         (selector (plist-get args :selector)))
+    (builder-emacs-conf--fast-batch-eval-async
+     `(progn (require 'builder-elisp-check)
+             (let ((builder-elisp-check-use-cache nil))
+               (builder-elisp-check-package ,dir :tools '(parens compile static)
+                                            :strict ,strict)))
+     (lambda (preflight)
+       (let ((finish
+              (lambda (tests)
+                (let ((ok (and (equal (plist-get preflight :status) "ok")
+                               (or (not run-tests)
+                                   (equal (plist-get tests :status) "ok")))))
+                  (funcall done nil
+                           (list :status (if ok "ok" "failed")
+                                 :success (if ok t :json-false)
+                                 :root dir :strict (if strict t :json-false)
+                                 :preflight preflight :tests tests
+                                 :elapsed_ms (round (* 1000 (- (float-time) start)))))))))
+         (if (not run-tests)
+             (funcall finish nil)
+           (builder-emacs-conf-package-test-report-async
+            finish dir :selector selector)))))))
 
 (mcpkit-register-tool 'builder_package_build 'builder
   :description "Build an installable .tar for an Elisp package into build/packages/ (from git HEAD; uncommitted changes are not included), or clean build artifacts (build/, .cache/, *.elc). action is build (default), clean or rebuild."
@@ -526,15 +526,16 @@ JSON false arrives as `:json-false'."
   (let* ((service (mcpkit-get-service 'builder))
          (tool-str (if (symbolp tool-name) (symbol-name tool-name) tool-name))
          (tool (map-elt (mcpkit-service-tools service) tool-str))
-         result)
+         result completed failure)
     (unless tool
       (error "Tool %s not found on service builder" tool-str))
     (funcall (mcpkit-tool-handler tool)
              (or args '())
              (lambda (err res)
-               (if err
-                   (error "%s" err)
-                 (setq result res))))
+               (setq failure err result res completed t)))
+    (while (not completed)
+      (accept-process-output nil 0.1))
+    (when failure (error "%s" failure))
     result))
 
 (require 'builder-elpaish nil t)

@@ -444,6 +444,79 @@
     (should-error (builder-mcp-call-tool 'builder_package_build
                                          (list :directory tmp :action "nope"))))))
 
+(ert-deftest builder-test/mcp-tests-yield-and-overlap ()
+  "Two test requests return before either child finishes."
+  (builder-tools-test--with-dir base
+    (let* ((root (expand-file-name "demo/" base))
+           (tool (map-elt (mcpkit-service-tools (mcpkit-get-service 'builder))
+                          "builder_run_tests"))
+           (handler (mcpkit-tool-handler tool))
+           first second)
+      (builder-tools-test--package root "demo")
+      (builder-tools-test--write
+       (expand-file-name "test/test-demo.el" root)
+       "(require 'ert)\n(ert-deftest demo-test/slow () (sleep-for 0.5) (should t))\n")
+      (funcall handler (list :root root) (lambda (err res) (setq first (or err res))))
+      (should-not first)
+      (funcall handler (list :root root) (lambda (err res) (setq second (or err res))))
+      (should-not second)
+      (let ((deadline (+ (float-time) 20)))
+        (while (and (not (and first second)) (< (float-time) deadline))
+          (accept-process-output nil 0.1)))
+      (should (equal (plist-get first :status) "ok"))
+      (should (equal (plist-get second :status) "ok")))))
+
+(ert-deftest builder-test/mcp-validate-yields-and-reports-preflight-failure ()
+  "The validation callback arrives after return and reports lint failures."
+  (builder-tools-test--with-dir base
+    (let* ((root (expand-file-name "demo/" base))
+           (tool (map-elt (mcpkit-service-tools (mcpkit-get-service 'builder))
+                          "elisp_validate"))
+           result)
+      (builder-tools-test--package root "demo" "(defun demo-broken ( )")
+      (funcall (mcpkit-tool-handler tool) (list :directory root :tests :json-false)
+               (lambda (err res) (setq result (or err res))))
+      (should-not result)
+      (let ((deadline (+ (float-time) 20)))
+        (while (and (not result) (< (float-time) deadline))
+          (accept-process-output nil 0.1)))
+      (should (equal (plist-get result :status) "failed"))
+      (should (equal (plist-get (plist-get result :preflight) :status) "failed")))))
+
+(ert-deftest builder-test/mcp-preflight-isolated-yields ()
+  "Isolated `elisp_preflight' yields and completes asynchronously."
+  (builder-tools-test--with-dir base
+    (let* ((root (expand-file-name "demo/" base))
+           (tool (map-elt (mcpkit-service-tools (mcpkit-get-service 'builder))
+                          "elisp_preflight"))
+           result)
+      (builder-tools-test--package root "demo")
+      (funcall (mcpkit-tool-handler tool)
+               (list :directory root :isolated t :tools ["parens"])
+               (lambda (err res) (setq result (or err res))))
+      (should-not result)
+      (let ((deadline (+ (float-time) 20)))
+        (while (and (not result) (< (float-time) deadline))
+          (accept-process-output nil 0.1)))
+      (should (equal (plist-get result :status) "ok")))))
+
+(ert-deftest builder-test/mcp-test-child-failure-calls-back ()
+  "A child that exits or fails to spawn reports an error once."
+  (let* ((tool (map-elt (mcpkit-service-tools (mcpkit-get-service 'builder))
+                        "builder_run_tests")))
+    (dolist (prog '("/bin/false" "/nonexistent-builder-emacs-binary"))
+      (let ((count 0) result)
+        (cl-letf (((symbol-function 'builder-emacs-conf--emacs-program)
+                   (lambda () prog)))
+          (funcall (mcpkit-tool-handler tool) (list :root default-directory)
+                   (lambda (err res) (setq count (1+ count) result (or err res)))))
+        (let ((deadline (+ (float-time) 10)))
+          (while (and (not result) (< (float-time) deadline))
+            (accept-process-output nil 0.1)))
+        (should (= count 1))
+        (should (equal (plist-get result :status) "error"))
+        (should (eq (plist-get result :success) :json-false))))))
+
 (ert-deftest builder-test/mcp-run-tests-reports-failures-from-subprocess ()
   "`builder_run_tests' with a root runs the package tests in a subprocess."
   (builder-tools-test--with-dir base

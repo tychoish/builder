@@ -152,11 +152,13 @@ Emacs Lisp packages:
   Returns structured findings (tool, file, line, severity, message).  Findings
   are cached per file, so a re-run after an edit only re-checks what changed;
   pass =cache= false to force, or =isolated= true for a fresh subprocess.
-- =builder_run_tests=: With a =root=, loads the package and runs its ERT tests
-  in a fast isolated subprocess (no =package-initialize=) and returns counts
-  plus each failing test and its condition.  =selector= (regexp), =prefix= and
-  =glob= narrow the run.  Without a root it runs an ERT selector form in the
-  live Emacs.
+- =builder_run_tests=: Loads the package and runs its ERT tests in a fast
+  isolated subprocess (no =package-initialize=, non-blocking to the daemon's
+  event loop) and returns counts plus each failing test and its condition.
+  =root= (or =directory=) defaults to =default-directory=; =selector= (regexp),
+  =prefix= and =glob= narrow the run.
+- =elisp_validate=: Non-blocking pre-commit CI validation gate running isolated
+  strict preflight and isolated ERT tests.
 - =builder_package_build=: Builds an installable =.tar= into =build/packages/=
   (=action= =build=), cleans artifacts (=clean=), or both (=rebuild=).
 - =builder_package_unused=: Lists installed packages outside the dependency
