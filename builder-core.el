@@ -325,10 +325,12 @@ SEND-WHEN controls when a notification is sent."
         (when (re-search-forward "\\(^Compilation.*\n$\\|\n\\{2,\\}\\)" nil t)
           (replace-match ""))
         (goto-char (point-max))
-        (compilation-insert-annotation
-         (format "\n--- %s completed in %.06fs at %s\n\n"
-                 compile-result-message elapsed
-                 (format-time-string "%Y-%m-%d %H:%M:%S" end-at)))
+        (let ((summary (format "\n--- %s completed in %.06fs at %s\n\n"
+                               compile-result-message elapsed
+                               (format-time-string "%Y-%m-%d %H:%M:%S" end-at))))
+          (if (fboundp 'compilation-insert-annotation)
+              (compilation-insert-annotation summary)
+            (insert summary)))
         (setq buffer-read-only t)))))
 
 (defun builder-reset-finish-hooks ()
