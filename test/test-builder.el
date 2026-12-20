@@ -1703,5 +1703,500 @@ or a resolved-but-unsuccessful result alike."
         (builder--get-candidates default-directory)
         (should (null events))))))
 
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Project helpers (7a6b7)
+
+(ert-deftest builder-test/project-helpers-with-project-el ()
+  "Project helpers use `project-current' when `projectile' is absent."
+  (let* ((tmp-root (file-name-as-directory
+                    (make-temp-file "builder-proj-el-" t)))
+         (sub-dir (expand-file-name "sub" tmp-root))
+         (proj-buf (generate-new-buffer " *builder-test-proj-el*"))
+         (other-buf (generate-new-buffer " *builder-test-other-el*"))
+         (orig-featurep (symbol-function 'featurep))
+         (fake-proj (cons 'transient tmp-root)))
+    (unwind-protect
+        (progn
+          (make-directory sub-dir t)
+          (with-current-buffer proj-buf
+            (emacs-lisp-mode)
+            (setq default-directory sub-dir))
+          (with-current-buffer other-buf
+            (text-mode)
+            (setq default-directory temporary-file-directory))
+          (cl-letf (((symbol-function 'featurep)
+                     (lambda (feature &optional subfeature)
+                       (unless (eq feature 'projectile)
+                         (funcall orig-featurep feature subfeature))))
+                    ((symbol-function 'project-current)
+                     (lambda (&optional _maybe-prompt _dir) fake-proj))
+                    ((symbol-function 'project-root)
+                     (lambda (_proj) tmp-root))
+                    ((symbol-function 'project-buffers)
+                     (lambda (_proj) (list proj-buf other-buf))))
+            (let ((default-directory sub-dir))
+              (should (equal (builder--project-root) tmp-root))
+              (should (equal (builder--project-name)
+                             (file-name-nondirectory
+                              (directory-file-name tmp-root))))
+              (should (equal (builder--project-buffers)
+                             (list proj-buf other-buf)))
+              (should (memq proj-buf (builder--mode-buffers 'prog-mode)))
+              (should-not (memq other-buf (builder--mode-buffers 'prog-mode)))
+              (with-current-buffer proj-buf
+                (should (memq proj-buf (builder--mode-buffers)))
+                (should (equal (builder--mode-buffers-for-project 'prog-mode)
+                               (list proj-buf)))
+                (should (equal (builder--mode-buffers-for-project)
+                               (list proj-buf)))))))
+      (when (buffer-live-p proj-buf) (kill-buffer proj-buf))
+      (when (buffer-live-p other-buf) (kill-buffer other-buf))
+      (delete-directory tmp-root t))))
+
+(ert-deftest builder-test/project-helpers-fallback-to-default-directory ()
+  "Project helpers fall back to `default-directory' without project backends."
+  (let* ((tmp-dir (file-name-as-directory
+                   (make-temp-file "builder-proj-fallback-" t)))
+         (in-buf (generate-new-buffer " *builder-test-in-dir*"))
+         (out-buf (generate-new-buffer " *builder-test-out-dir*"))
+         (orig-featurep (symbol-function 'featurep)))
+    (unwind-protect
+        (progn
+          (with-current-buffer in-buf
+            (prog-mode)
+            (setq default-directory tmp-dir))
+          (with-current-buffer out-buf
+            (prog-mode)
+            (setq default-directory temporary-file-directory))
+          (cl-letf (((symbol-function 'featurep)
+                     (lambda (feature &optional subfeature)
+                       (unless (eq feature 'projectile)
+                         (funcall orig-featurep feature subfeature))))
+                    ((symbol-function 'project-current)
+                     (lambda (&optional _maybe-prompt _dir) nil)))
+            (let ((default-directory tmp-dir))
+              (should (equal (builder--project-root)
+                             (expand-file-name tmp-dir)))
+              (should (equal (builder--project-name)
+                             (file-name-nondirectory
+                              (directory-file-name
+                               (expand-file-name tmp-dir)))))
+              (let ((bufs (builder--project-buffers)))
+                (should (memq in-buf bufs))
+                (should-not (memq out-buf bufs)))
+              (let ((mode-bufs (builder--mode-buffers-for-project 'prog-mode)))
+                (should (memq in-buf mode-bufs))
+                (should-not (memq out-buf mode-bufs))))))
+      (when (buffer-live-p in-buf) (kill-buffer in-buf))
+      (when (buffer-live-p out-buf) (kill-buffer out-buf))
+      (delete-directory tmp-dir t))))
+
+(ert-deftest builder-test/project-helpers-with-projectile ()
+  "Project helpers prefer `projectile' when the feature is loaded."
+  (let* ((tmp-root (file-name-as-directory
+                    (make-temp-file "builder-proj-tile-" t)))
+         (lisp-buf (generate-new-buffer " *builder-test-tile-lisp*"))
+         (text-buf (generate-new-buffer " *builder-test-tile-text*"))
+         (orig-featurep (symbol-function 'featurep)))
+    (unwind-protect
+        (progn
+          (with-current-buffer lisp-buf
+            (emacs-lisp-mode))
+          (with-current-buffer text-buf
+            (text-mode))
+          (cl-letf (((symbol-function 'featurep)
+                     (lambda (feature &optional subfeature)
+                       (or (eq feature 'projectile)
+                           (funcall orig-featurep feature subfeature))))
+                    ((symbol-function 'projectile-project-root)
+                     (lambda () (concat "  " tmp-root "  ")))
+                    ((symbol-function 'projectile-project-name)
+                     (lambda () " --my-proj-- "))
+                    ((symbol-function 'projectile-project-buffers)
+                     (lambda () (list lisp-buf text-buf)))
+                    ((symbol-function 'project-current)
+                     (lambda (&optional _maybe-prompt _dir)
+                       (error "project-current should not run when projectile handles it"))))
+            (should (equal (builder--project-root) tmp-root))
+            (should (equal (builder--project-name) "my-proj"))
+            (should (equal (builder--project-buffers)
+                           (list lisp-buf text-buf)))
+            (should (equal (builder--mode-buffers-for-project 'emacs-lisp-mode)
+                           (list lisp-buf)))))
+      (when (buffer-live-p lisp-buf) (kill-buffer lisp-buf))
+      (when (buffer-live-p text-buf) (kill-buffer text-buf))
+      (delete-directory tmp-root t))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Compile post-hook regex & thresholds (7a14a1)
+
+(ert-deftest builder-test/compile-post-hook-regex-stripping ()
+  "`builder--compile-post-hook' strips headers and handles no-match buffers."
+  (let ((now '(0 1000 0 0))
+        (started '(0 999 0 0)))
+    (cl-letf (((symbol-function 'current-time) (lambda () now))
+              ((symbol-function 'current-idle-time) (lambda () nil))
+              ((symbol-function 'alert) #'ignore)
+              ((symbol-function 'async-start-process) #'ignore))
+      ;; Buffer with a Compilation header and blank line.
+      (with-temp-buffer
+        (compilation-mode)
+        (setq-local compilation-arguments '("make test"))
+        (let ((inhibit-read-only t))
+          (insert "Compilation started at Sat Dec 19 21:00:00\n\n"
+                  "Running tests...\n"))
+        (builder--compile-post-hook (current-buffer) "finished\n" started)
+        (let ((content (buffer-string)))
+          (should-not (string-match-p "^Compilation started" content))
+          (should (string-match-p "Running tests\\.\\.\\." content))
+          (should (string-match-p "--- finished completed in 1\\.000000s at" content))
+          (should buffer-read-only)))
+      ;; Buffer without any Compilation header or double newlines.
+      (with-temp-buffer
+        (compilation-mode)
+        (setq-local compilation-arguments '("make lint"))
+        (let ((inhibit-read-only t))
+          (insert "Single line output\n"))
+        (builder--compile-post-hook (current-buffer) "finished" started)
+        (let ((content (buffer-string)))
+          (should (string-match-p "Single line output" content))
+          (should (string-match-p "--- finished completed in 1\\.000000s at" content)))))))
+
+(ert-deftest builder-test/compile-post-hook-thresholds ()
+  "`builder--compile-post-hook' triggers alerts and notifications by thresholds."
+  (let ((now '(0 1000 0 0))
+        alert-calls
+        notify-calls)
+    (cl-letf (((symbol-function 'current-time) (lambda () now))
+              ((symbol-function 'alert)
+               (lambda (msg &rest args)
+                 (push (list msg args) alert-calls)))
+              ((symbol-function 'async-start-process)
+               (lambda (name prog _cb &rest args)
+                 (push (list name prog args) notify-calls))))
+      (with-temp-buffer
+        (compilation-mode)
+        (setq-local compilation-arguments '("cargo test"))
+        ;; 1. Active user (idle=nil), short duration (1s): neither fires.
+        (cl-letf (((symbol-function 'current-idle-time) (lambda () nil)))
+          (builder--compile-post-hook
+           (current-buffer) "finished" '(0 999 0 0)
+           :process-name "notify" :program "sardis" :args '("notify" "send")
+           :alert-threshold 60 :notification-threshold 120)
+          (should (null alert-calls))
+          (should (null notify-calls)))
+        ;; 2. Active user (idle=nil), duration > alert-threshold (70s), < notify (120s).
+        (setq alert-calls nil notify-calls nil)
+        (cl-letf (((symbol-function 'current-idle-time) (lambda () nil)))
+          (builder--compile-post-hook
+           (current-buffer) "finished" '(0 930 0 0)
+           :process-name "notify" :program "sardis" :args '("notify" "send")
+           :alert-threshold 60 :notification-threshold 120)
+          (should (= (length alert-calls) 1))
+          (should (null notify-calls)))
+        ;; 3. Active user (idle=nil), duration > notification-threshold (130s): both fire.
+        (setq alert-calls nil notify-calls nil)
+        (cl-letf (((symbol-function 'current-idle-time) (lambda () nil)))
+          (builder--compile-post-hook
+           (current-buffer) "finished" '(0 870 0 0)
+           :process-name "notify" :program "sardis" :args '("notify" "send")
+           :alert-threshold 60 :notification-threshold 120)
+          (should (= (length alert-calls) 1))
+          (should (= (length notify-calls) 1)))
+        ;; 4. Idle > 30s (35s) and <= 60s, short duration (1s): only alert fires.
+        (setq alert-calls nil notify-calls nil)
+        (cl-letf (((symbol-function 'current-idle-time)
+                   (lambda () (seconds-to-time 35))))
+          (builder--compile-post-hook
+           (current-buffer) "finished" '(0 999 0 0)
+           :process-name "notify" :program "sardis" :args '("notify" "send")
+           :alert-threshold 60 :notification-threshold 120)
+          (should (= (length alert-calls) 1))
+          (should (null notify-calls)))
+        ;; 5. Idle > 60s (65s), short duration (1s): both alert and notify fire.
+        (setq alert-calls nil notify-calls nil)
+        (cl-letf (((symbol-function 'current-idle-time)
+                   (lambda () (seconds-to-time 65))))
+          (builder--compile-post-hook
+           (current-buffer) "finished" '(0 999 0 0)
+           :process-name "notify" :program "sardis" :args '("notify" "send")
+           :alert-threshold 60 :notification-threshold 120)
+          (should (= (length alert-calls) 1))
+          (should (= (length notify-calls) 1)))))))
+
+(ert-deftest builder-test/select-forwards-notification-threshold ()
+  "`builder-select' forwards `:notification-threshold' to `builder--compile-post-hook'."
+  (let* ((tmp-dir (file-name-as-directory (make-temp-file "builder-sel-thresh-" t)))
+         (buf-name "*builder-test-thresh*")
+         (compile-buf (generate-new-buffer buf-name))
+         (cand (make-builder-candidate
+                :id 'custom-thresh
+                :name "custom-thresh"
+                :command "echo ok"
+                :directory tmp-dir
+                :notification-threshold 42))
+         (table (make-hash-table :test #'equal))
+         captured-threshold)
+    (builder--add-candidate table cand)
+    (unwind-protect
+        (with-temp-buffer
+          (cl-letf (((symbol-function 'builder--project-root) (lambda () tmp-dir))
+                    ((symbol-function 'builder--project-name) (lambda () "proj"))
+                    ((symbol-function 'builder--get-candidates) (lambda (&rest _) table))
+                    ((symbol-function 'builder--buffer-for-command) (lambda (_) nil))
+                    ((symbol-function 'builder--project-compilation-buffers)
+                     (lambda (&rest _) (make-hash-table :test #'equal)))
+                    ((symbol-function 'save-some-buffers) #'ignore)
+                    ((symbol-function 'compilation-start)
+                     (lambda (&rest _) compile-buf))
+                    ((symbol-function 'builder--compile-post-hook)
+                     (lambda (_buf _msg _start &rest plist)
+                       (setq captured-threshold
+                             (plist-get plist :notification-threshold)))))
+            (let ((active (builder-select 'custom-thresh
+                                          :force t
+                                          :directory tmp-dir
+                                          :buffer-name buf-name)))
+              (should (eq active compile-buf))
+              (builder--run-finish-hook-callbacks active "finished")
+              (should (eql captured-threshold 42)))))
+      (when (buffer-live-p compile-buf) (kill-buffer compile-buf))
+      (delete-directory tmp-dir t))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Rust manifest parsing (7a14a1)
+
+(ert-deftest builder-test/rust-manifest-parsing-multi-section ()
+  "Test `builder-rust-packages' and `builder-rust-binaries' on multi-section Cargo.toml."
+  (let* ((tmp-dir (make-temp-file "builder-rust-multi-" t))
+         (cargo-toml (f-join tmp-dir "Cargo.toml"))
+         (src-dir (f-join tmp-dir "src"))
+         (bin-dir (f-join src-dir "bin")))
+    (unwind-protect
+        (progn
+          (make-directory bin-dir t)
+          (f-write-text
+           (concat "[workspace]\n"
+                   "name = \"dep-pkg\"\n\n"
+                   "[[bin]]\n"
+                   "path = \"src/unnamed.rs\"\n\n"
+                   "[dependencies]\n"
+                   "name = \"dep-pkg\"\n\n"
+                   "[[bin]]\n"
+                   "name = \"custom-cli\"\n"
+                   "path = \"src/bin/custom-cli.rs\"\n\n"
+                   "[package]\n"
+                   "name = \"my-app\"\n"
+                   "version = \"0.1.0\"\n")
+           'utf-8 cargo-toml)
+          (f-write-text "fn main() {}\n" 'utf-8 (f-join src-dir "main.rs"))
+          (f-write-text "fn main() {}\n" 'utf-8 (f-join bin-dir "tool.rs"))
+          (f-write-text "fn main() {}\n" 'utf-8 (f-join bin-dir "custom-cli.rs"))
+          (should (equal (builder-rust-packages tmp-dir) '("my-app")))
+          (let ((bins (builder-rust-binaries tmp-dir)))
+            (should-not (member "dep-pkg" bins))
+            (should (= (length bins) 3))
+            (should (equal (sort (copy-sequence bins) #'string<)
+                           '("custom-cli" "my-app" "tool")))))
+      (f-delete tmp-dir t))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; builder-select & builder--find-candidate (7a14a1)
+
+(ert-deftest builder-test/find-candidate-edge-cases ()
+  "Test `builder--find-candidate' struct, string, priority, and nil cases."
+  (let* ((table (make-hash-table :test #'equal))
+         (c-low (make-builder-candidate
+                 :id 'unit-low
+                 :action 'test
+                 :name "low-prio-test"
+                 :command "cargo test --low"
+                 :priority 4))
+         (c-high (make-builder-candidate
+                  :id 'unit-high
+                  :action 'test
+                  :name "high-prio-test"
+                  :command "cargo test --high"
+                  :priority 1)))
+    (builder--add-candidate table c-low)
+    (builder--add-candidate table c-high)
+    ;; Struct pass-through and nil.
+    (should (eq (builder--find-candidate c-low (make-hash-table :test #'equal))
+                c-low))
+    (should (null (builder--find-candidate nil table)))
+    ;; Priority ordering across multiple action matches.
+    (should (eq (builder--find-candidate 'test table) c-high))
+    ;; Command string match when name differs.
+    (should (eq (builder--find-candidate "cargo test --low" table) c-low))
+    ;; String-to-interned-symbol fallback for id and action.
+    (should (eq (builder--find-candidate "unit-low" table) c-low))
+    (should (eq (builder--find-candidate "test" table) c-high))
+    ;; Unmatched string returns nil.
+    (should (null (builder--find-candidate "builder-nonexistent-cand-xyz" table)))))
+
+(ert-deftest builder-test/select-options-recompile-and-hook ()
+  "Test `builder-select' options, recompile vs new start, and candidate hook."
+  (let* ((tmp-dir (file-name-as-directory (make-temp-file "builder-select-" t)))
+         (sub-dir (file-name-as-directory (expand-file-name "sub" tmp-dir)))
+         (buf-name "*builder-test-select*")
+         (existing-buf (generate-new-buffer buf-name))
+         (new-buf (generate-new-buffer "*builder-test-select-new*"))
+         hook-calls
+         (cand (make-builder-candidate
+                :id 'sel-test
+                :name "sel-test"
+                :command "make test"
+                :directory sub-dir
+                :hook (lambda (b msg) (push (list b msg) hook-calls))))
+         (table (make-hash-table :test #'equal))
+         minibuffer-calls
+         acr-calls
+         compile-start-calls
+         recompile-calls)
+    (make-directory sub-dir t)
+    (builder--add-candidate table cand)
+    (unwind-protect
+        (with-temp-buffer
+          (with-current-buffer existing-buf
+            (compilation-mode)
+            (setq-local compilation-arguments '("make test")))
+          (cl-letf (((symbol-function 'builder--project-root) (lambda () tmp-dir))
+                    ((symbol-function 'builder--project-name) (lambda () "selproj"))
+                    ((symbol-function 'builder--get-candidates) (lambda (&rest _) table))
+                    ((symbol-function 'builder--buffer-for-command) (lambda (_) nil))
+                    ((symbol-function 'builder--project-compilation-buffers)
+                     (lambda (&rest _) (make-hash-table :test #'equal)))
+                    ((symbol-function 'save-some-buffers) #'ignore)
+                    ((symbol-function 'read-from-minibuffer)
+                     (lambda (prompt initial &rest _)
+                       (push (list prompt initial) minibuffer-calls)
+                       "make test --edited"))
+                    ((symbol-function 'annotated-completing-read)
+                     (lambda (_cands &rest plist)
+                       (push plist acr-calls)
+                       buf-name))
+                    ((symbol-function 'recompile)
+                     (lambda (&rest _)
+                       (push (current-buffer) recompile-calls)))
+                    ((symbol-function 'compilation-start)
+                     (lambda (cmd mode name-fn)
+                       (push (list cmd mode (funcall name-fn nil) default-directory)
+                             compile-start-calls)
+                       new-buf)))
+            ;; 1. Matching existing buffer + :force + no prefix arg -> recompile.
+            (let ((current-prefix-arg nil))
+              (should (eq (builder-select 'sel-test
+                                          :force t
+                                          :directory tmp-dir
+                                          :buffer-name buf-name)
+                          existing-buf))
+              (should (equal recompile-calls (list existing-buf)))
+              (should (null compile-start-calls))
+              (should (null minibuffer-calls))
+              (should (null acr-calls)))
+            ;; Candidate hook runs once when compilation finishes.
+            (cl-letf (((symbol-function 'builder--compile-post-hook) #'ignore))
+              (builder--run-finish-hook-callbacks existing-buf "finished\n")
+              (should (equal hook-calls (list (list existing-buf "finished\n"))))
+              (builder--run-finish-hook-callbacks existing-buf "again\n")
+              (should (= (length hook-calls) 1)))
+            ;; 2. Non-nil prefix arg forces fresh `compilation-start'.
+            (setq recompile-calls nil compile-start-calls nil)
+            (let ((current-prefix-arg '(4)))
+              (should (eq (builder-select 'sel-test
+                                          :force t
+                                          :directory tmp-dir
+                                          :buffer-name buf-name)
+                          new-buf))
+              (should (null recompile-calls))
+              (should (= (length compile-start-calls) 1))
+              (should (equal (car compile-start-calls)
+                             (list "make test" 'compilation-mode buf-name sub-dir))))
+            ;; 3. :edit t prompts via minibuffer, command differs -> compilation-start.
+            (setq recompile-calls nil compile-start-calls nil
+                  minibuffer-calls nil acr-calls nil)
+            (let ((current-prefix-arg nil))
+              (should (eq (builder-select 'sel-test
+                                          :force t
+                                          :edit t
+                                          :directory tmp-dir
+                                          :buffer-name buf-name)
+                          new-buf))
+              (should (= (length minibuffer-calls) 1))
+              (should (null acr-calls))
+              (should (null recompile-calls))
+              (should (equal (car compile-start-calls)
+                             (list "make test --edited" 'compilation-mode
+                                   buf-name sub-dir))))
+            ;; 4. Without :force or :buffer-name, uses `annotated-completing-read'.
+            (setq compile-start-calls nil acr-calls nil)
+            (let ((current-prefix-arg nil))
+              (with-current-buffer existing-buf
+                (setq-local compilation-arguments '("other-cmd")))
+              (builder-select 'sel-test :directory tmp-dir)
+              (should (= (length acr-calls) 1))
+              (should (= (length compile-start-calls) 1)))))
+      (when (buffer-live-p existing-buf) (kill-buffer existing-buf))
+      (when (buffer-live-p new-buf) (kill-buffer new-buf))
+      (delete-directory tmp-dir t))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; ERT prefix/glob runners & after-load helpers (7a14a1)
+
+(ert-deftest builder-test/ert-prefix-and-glob-runners ()
+  "Test ERT prefix extraction, candidates, and prefix/glob test runners."
+  (should (equal (builder--ert-test-name-prefixes "foo-bar/baz--qux")
+                 '("foo-" "foo-bar/" "foo-bar/baz--")))
+  (should (null (builder--ert-test-name-prefixes "singleword")))
+  (let ((fake-names '("alpha-one" "alpha-two" "beta/sub-a" "beta/sub-b" "solo-test"))
+        ran-selectors)
+    (cl-letf (((symbol-function 'builder--ert-test-names)
+               (lambda () fake-names))
+              ((symbol-function 'ert)
+               (lambda (selector) (push selector ran-selectors))))
+      (should (equal (builder--ert-known-prefixes)
+                     '("alpha-" "beta/" "beta/sub-")))
+      (should (equal (builder--ert-prefix-candidates)
+                     '(("alpha-" . "2 tests")
+                       ("beta/" . "2 tests")
+                       ("beta/sub-" . "2 tests"))))
+      (should (equal (builder--ert-prefix-candidates "*")
+                     '(("alpha-*" . "2 tests")
+                       ("beta/*" . "2 tests")
+                       ("beta/sub-*" . "2 tests"))))
+      (builder-run-ert-tests-with-prefix "alpha-")
+      (should (equal (car ran-selectors) '(member alpha-one alpha-two)))
+      (should-error (builder-run-ert-tests-with-prefix "missing-")
+                    :type 'user-error)
+      (builder-run-ert-tests-with-glob "beta/*-b")
+      (should (equal (car ran-selectors) '(member beta/sub-b)))
+      (should-error (builder-run-ert-tests-with-glob "nope-*")
+                    :type 'user-error))))
+
+(ert-deftest builder-test/after-load-alist-options-and-remove ()
+  "Test `builder--after-load-alist-options' and `builder-remove-eval-after-load'."
+  (let ((sentinel (copy-alist after-load-alist)))
+    (let ((after-load-alist
+           (list (list 'foo-feature (lambda () 1))
+                 (list "bar\\.el" (lambda () 1) (lambda () 2)))))
+      (let ((opts (builder--after-load-alist-options)))
+        (should (equal opts
+                       (list (list (format "%S" 'foo-feature)
+                                   'foo-feature
+                                   "1 pending form")
+                             (list (format "%S" "bar\\.el")
+                                   "bar\\.el"
+                                   "2 pending forms")))))
+      (cl-letf (((symbol-function 'annotated-completing-read)
+                 (lambda (table &rest _)
+                   (should (equal (assoc (format "%S" 'foo-feature) table)
+                                  (cons (format "%S" 'foo-feature) "1 pending form")))
+                   (format "%S" 'foo-feature))))
+        (builder-remove-eval-after-load)
+        (should-not (assq 'foo-feature after-load-alist))
+        (should (assoc "bar\\.el" after-load-alist))))
+    ;; Global `after-load-alist' remains unmodified outside the `let'.
+    (should (equal after-load-alist sentinel))))
+
 (provide 'test-builder)
 ;;; test-builder.el ends here
