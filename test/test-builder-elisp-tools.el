@@ -842,5 +842,95 @@
                   (should-not phase2-called)))
               (ignore orig-async))))))))
 
+;;;; AST flow-control complexity and style checks
+
+(ert-deftest builder-test/complexity-flags-deep-nesting-and-exempts-root-let ()
+  "Flags control-flow depth > 4 while exempting outer `let*' wrappers."
+  (with-temp-buffer
+    (insert ";;; demo.el --- Demo -*- lexical-binding: t; -*-\n"
+            "(defun demo-shallow (x)\n"
+            "  \"Shallow with root let*.\"\n"
+            "  (let* ((a x)\n"
+            "         (b (1+ a)))\n"
+            "    (with-current-buffer (current-buffer)\n"
+            "      (when a\n"
+            "        (if b\n"
+            "            (cond ((> a 0) a)\n"
+            "                  (t b))\n"
+            "          0)))))\n"
+            "(defun demo-deep (a b c d e)\n"
+            "  \"Six nested control forms.\"\n"
+            "  (when a\n"
+            "    (when b\n"
+            "      (when c\n"
+            "        (when d\n"
+            "          (when e\n"
+            "            1))))))\n")
+    (let* ((findings (builder-elisp-check-complexity (current-buffer)))
+           (rules (mapcar (lambda (f) (plist-get f :rule)) findings)))
+      (should (equal rules '(max-nesting-depth)))
+      (should (string-match-p "demo-deep" (plist-get (car findings) :message)))
+      (should (string-match-p "depth 5" (plist-get (car findings) :message)))
+      (should (= (plist-get (car findings) :line) 12)))))
+
+(ert-deftest builder-test/complexity-flags-boolean-soup-and-complex-let ()
+  "Flags deep boolean trees, over-long clauses, and complex `let*' bindings."
+  (with-temp-buffer
+    (insert ";;; demo.el --- Demo -*- lexical-binding: t; -*-\n"
+            "(defun demo-guards (a b c d e)\n"
+            "  \"Boolean soup and heavy let*.\"\n"
+            "  (let* ((val (cond\n"
+            "               (a 1)\n"
+            "               (b 2))))\n"
+            "    (when (or a (and b (not (or c d e))))\n"
+            "      val)))\n"
+            "(defun demo-five-clauses (a b c d e)\n"
+            "  \"Five-clause guard.\"\n"
+            "  (when (and a b c d e) t))\n")
+    (let* ((findings (builder-elisp-check-complexity (current-buffer)))
+           (rules (mapcar (lambda (f) (plist-get f :rule)) findings)))
+      (should (memq 'complex-let-binding rules))
+      (should (memq 'boolean-complexity rules))
+      (should (= (seq-count (lambda (r) (eq r 'boolean-complexity)) rules) 2)))))
+
+(ert-deftest builder-test/complexity-flags-branches-style-and-honors-ignore ()
+  "Flags cyclomatic branches, style rules, and honors `builder-lint: ignore'."
+  (with-temp-buffer
+    (insert ";;; demo.el --- Demo -*- lexical-binding: t; -*-\n"
+            "(defun demo-style (tbl xs)\n"
+            "  \"Multiple style violations.\"\n"
+            "  (when-let ((v (gethash 'k tbl)))\n"
+            "    (if v (while xs (setq xs (append xs nil))))))\n"
+            ";; builder-lint: ignore max-nesting-depth\n"
+            "(defun demo-suppressed (a b c d e)\n"
+            "  \"Suppressed nesting warning.\"\n"
+            "  (when a (when b (when c (when d (when e 1))))))\n")
+    (let* ((findings (builder-elisp-check-complexity (current-buffer)))
+           (rules (mapcar (lambda (f) (plist-get f :rule)) findings)))
+      (should (memq 'style-deprecated-let rules))
+      (should (memq 'style-gethash rules))
+      (should (memq 'style-if-without-else rules))
+      (should (memq 'style-append-in-loop rules))
+      (should-not (memq 'max-nesting-depth rules)))))
+
+(ert-deftest builder-test/check-package-surfaces-static-complexity-warnings ()
+  "`builder-elisp-check-package' emits warning findings with lines for complexity."
+  (builder-tools-test--with-dir tmp
+    (builder-tools-test--package
+     tmp "demo"
+     "(defun demo-nest (a b c d e)\n  \"Too deep.\"\n  (when a (when b (when c (when d (when e 1))))))")
+    (let* ((builder-elisp-check-use-cache nil)
+           (res (builder-elisp-check-package tmp :tools '(static)))
+           (findings (builder-tools-test--tools res "static")))
+      ;; Warnings do not fail the package check unless severity is set to error.
+      (should (equal (plist-get res :status) "ok"))
+      (should (= (plist-get res :errors) 0))
+      (should (>= (plist-get res :warnings) 1))
+      (should (seq-some (lambda (f)
+                          (and (equal (plist-get f :severity) "warning")
+                               (> (plist-get f :line) 0)
+                               (string-match-p "max-nesting-depth" (plist-get f :message))))
+                        findings)))))
+
 (provide 'test-builder-elisp-tools)
 ;;; test-builder-elisp-tools.el ends here

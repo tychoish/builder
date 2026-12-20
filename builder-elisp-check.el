@@ -245,9 +245,13 @@ relint reports (MESSAGE POS END-POS ...); POS is a buffer position."
 
 (defun builder-elisp-check--static (file)
   "Return builder static-analysis findings for the current buffer (FILE)."
-  (mapcar (lambda (msg)
-            (builder-elisp-check--finding 'static file 0 "error" msg))
-          (builder-elisp-lint-file (current-buffer))))
+  (mapcar (lambda (f)
+            (builder-elisp-check--finding
+             'static file
+             (plist-get f :line)
+             (plist-get f :severity)
+             (format "[%s] %s" (plist-get f :rule) (plist-get f :message))))
+          (builder-elisp-lint-findings (current-buffer))))
 
 (defun builder-elisp-check--unavailable (tool)
   "Return nil if TOOL can run, else a string saying why it cannot."
