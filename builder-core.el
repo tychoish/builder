@@ -20,17 +20,14 @@
 (require 'map)
 (require 'cl-lib)
 (require 'f)
-(require 'xtd-f)
-(require 'xtd-macro)
-(require 'xtd-dash)
-(require 'xtd-project)
-(require 'xtd-s)
+(require 'project)
 (require 'annotated-completing-read)
 
 (declare-function alert "alert" (message &rest args))
 (declare-function async-start-process "async" (name program finish-func &rest program-args))
-(declare-function mode-buffers "xtd-project" (mode &optional buffer-list))
-(declare-function mode-buffers-for-project "xtd-project" (&rest args))
+(declare-function projectile-project-root "projectile")
+(declare-function projectile-project-name "projectile")
+(declare-function projectile-project-buffers "projectile")
 (defvar sprite-instance-id)
 
 (defun builder--instance-id ()
@@ -57,6 +54,94 @@
       (if-let* ((file (buffer-file-name b)))
           (if (file-directory-p file) file (file-name-directory file))
         default-directory))))
+
+(defun builder--trimmed-or-nil (value)
+  "Return VALUE trimmed of whitespace if non-empty string, else nil."
+  (when (stringp value)
+    (let ((trimmed (string-trim value)))
+      (unless (string-empty-p trimmed)
+        trimmed))))
+
+(defun builder--project-root ()
+  "Return current project root, falling back to `default-directory'."
+  (or (when (featurep 'projectile)
+        (builder--trimmed-or-nil (projectile-project-root)))
+      (when-let* ((proj (project-current nil)))
+        (project-root proj))
+      (expand-file-name default-directory)))
+
+(defun builder--project-name ()
+  "Return current project name, falling back to directory basename."
+  (let ((raw (or (when (featurep 'projectile)
+                   (projectile-project-name))
+                 (when-let* ((proj (project-current nil)))
+                   (file-name-nondirectory
+                    (directory-file-name (project-root proj))))
+                 (file-name-nondirectory
+                  (directory-file-name
+                   (expand-file-name default-directory))))))
+    (when (stringp raw)
+      (let ((trimmed (string-trim raw "\\W+" "\\W+")))
+        (unless (string-empty-p trimmed)
+          trimmed)))))
+
+(defun builder--project-buffers ()
+  "Return buffers belonging to the current project."
+  (or (when (featurep 'projectile)
+        (projectile-project-buffers))
+      (when-let* ((proj (project-current nil)))
+        (project-buffers proj))
+      (let ((dir (expand-file-name default-directory)))
+        (seq-filter
+         (lambda (b)
+           (with-current-buffer b
+             (file-in-directory-p default-directory dir)))
+         (buffer-list)))))
+
+(defun builder--mode-buffers (&optional mode)
+  "Return live buffers whose major mode derives from MODE.
+MODE defaults to `major-mode' of the calling buffer."
+  (let ((target-mode (or mode major-mode)))
+    (seq-filter (lambda (b)
+                  (provided-mode-derived-p
+                   (buffer-local-value 'major-mode b)
+                   target-mode))
+                (buffer-list))))
+
+(defun builder--mode-buffers-for-project (&optional mode)
+  "Return project buffers whose major mode derives from MODE.
+MODE defaults to `major-mode' of the calling buffer."
+  (let ((target-mode (or mode major-mode)))
+    (seq-filter (lambda (b)
+                  (provided-mode-derived-p
+                   (buffer-local-value 'major-mode b)
+                   target-mode))
+                (builder--project-buffers))))
+
+(defun builder--buffer-name-function (name)
+  "Return a `compilation-buffer-name-function' returning NAME."
+  (lambda (&optional _) name))
+
+(defvar-local builder--finish-hook-callbacks nil
+  "One-shot callbacks run when compilation finishes in this buffer.")
+
+(defun builder--run-finish-hook-callbacks (buffer msg)
+  "Run and clear one-shot finish callbacks in BUFFER with MSG."
+  (let ((callbacks (with-current-buffer buffer
+                     (prog1 (nreverse builder--finish-hook-callbacks)
+                       (setq-local builder--finish-hook-callbacks nil)
+                       (remove-hook 'compilation-finish-functions
+                                    #'builder--run-finish-hook-callbacks
+                                    t)))))
+    (dolist (fn callbacks)
+      (funcall fn buffer msg))))
+
+(defun builder--add-finish-hook (buffer fn)
+  "Register one-shot finish callback FN on compilation BUFFER."
+  (with-current-buffer buffer
+    (push fn builder--finish-hook-callbacks)
+    (add-hook 'compilation-finish-functions
+              #'builder--run-finish-hook-callbacks nil t)))
 
 
 (defun builder--find-candidate (target table)
@@ -112,8 +197,9 @@ BUFFER-NAME specifies an optional custom compilation buffer name."
   (interactive)
   (let* ((dir (or directory default-directory))
          (default-directory dir)
-         (project-root-directory (approximate-project-root))
-         (candidates (builder--get-candidates dir))
+         (project-root-directory (builder--project-root))
+         (candidates (builder--get-candidates
+                      dir (when (stringp target) target)))
          (candidate (when target (builder--find-candidate target candidates))))
 
     (unless candidate
@@ -133,7 +219,7 @@ BUFFER-NAME specifies an optional custom compilation buffer name."
            (op-name (or buffer-name
                         (if force
                             (or prior-buf-name
-                                (format "*compilation*<%s>" (approximate-project-name)))
+                                (format "*compilation*<%s>" (builder--project-name)))
                           (annotated-completing-read
                            compilation-buffer-candidates
                            :prompt "compilation buffer => "
@@ -155,32 +241,29 @@ BUFFER-NAME specifies an optional custom compilation buffer name."
                  (compilation-start
                   compile-command
                   'compilation-mode
-                  (compile-buffer-name op-name))))))
+                  (builder--buffer-name-function op-name)))))
+            (force-notify current-prefix-arg)
+            (notify-threshold
+             (or (builder-candidate-notification-threshold candidate) 120)))
 
-        (with-current-buffer active-buf
-          (add-one-shot-hook :name (format "%s notification hook" op-name)
-           :hook 'compilation-finish-functions
-           :local t
-           :make-unique t
-           :args (compilation-buffer msg)
-           :form (builder--compile-post-hook
-                  compilation-buffer
-                  msg
-                  start-at
-                  :process-name "sardis-notify"
-                  :program "sardis"
-                  :args '("notify" "send")
-                  :send-when (or current-prefix-arg
-                                 (not (get-buffer-window active-buf t))
-                                 (< 10 (float-time (time-since (current-idle-time)))))))
+        (builder--add-finish-hook
+         active-buf
+         (lambda (compilation-buffer msg)
+           (builder--compile-post-hook
+            compilation-buffer
+            msg
+            start-at
+            :process-name "sardis-notify"
+            :program "sardis"
+            :args '("notify" "send")
+            :notification-threshold notify-threshold
+            :send-when (or force-notify
+                           (not (get-buffer-window active-buf t))
+                           (when-let* ((idle (current-idle-time)))
+                             (< 10 (float-time idle)))))))
 
-          (when-let* ((hook (builder-candidate-hook candidate)))
-            (add-one-shot-hook :name (format "post-%s-hook-operation" op-name)
-             :hook 'compilation-finish-functions
-             :make-unique t
-             :local t
-             :args (compilation-buffer msg)
-             :form (funcall hook compilation-buffer msg))))
+        (when-let* ((hook (builder-candidate-hook candidate)))
+          (builder--add-finish-hook active-buf hook))
 
         active-buf))))
 
@@ -200,27 +283,36 @@ the compilation began.  PROCESS-NAME, PROGRAM and ARGS describe the run.
 ALERT-THRESHOLD and NOTIFICATION-THRESHOLD are durations in seconds;
 SEND-WHEN controls when a notification is sent."
   (let* ((end-at (current-time))
-	 (duration (time-subtract end-at started-at))
-	 (compile-result-message (string-trim compile-result-message))
-	 (msg (format "build %s in %.06fs -- %s"
-		      compile-result-message
-		      (float-time duration)
-		      (with-current-buffer buffer
-		        (string-trim (car compilation-arguments))))))
+         (duration (time-subtract end-at started-at))
+         (elapsed (float-time duration))
+         (idle-seconds (if-let* ((idle (current-idle-time)))
+                           (float-time idle)
+                         0.0))
+         (compile-result-message (string-trim compile-result-message))
+         (msg (format "build %s in %.06fs -- %s"
+                      compile-result-message
+                      elapsed
+                      (with-current-buffer buffer
+                        (string-trim (or (car compilation-arguments) ""))))))
 
     (when (or send-when
-	      (> alert-threshold (float-time (time-since (current-idle-time))))
-	      (and (> (float-time duration) notification-threshold) process-name program args))
+              (> idle-seconds alert-threshold)
+              (and (> elapsed notification-threshold) process-name program args))
 
       (apply #'async-start-process
-	     (pa "emacs-process-name" :is process-name)
-	     (pa "program" :is program)
-	     (pa "on-finish" :is (lambda (out) (message "INFO: notify process for %s completed [%s] with %s" (buffer-name buffer) out compile-result-message)))
-	     (append args (-strings (format "<%s> %s -- %s" (builder--instance-id) (buffer-name buffer) msg)))))
+             process-name
+             program
+             (lambda (out)
+               (message "INFO: notify process for %s completed [%s] with %s"
+                        (buffer-name buffer) out compile-result-message))
+             (append args (list (format "<%s> %s -- %s"
+                                        (builder--instance-id)
+                                        (buffer-name buffer)
+                                        msg)))))
 
     (when (or send-when
-	      (> (/ alert-threshold 2) (float-time (time-since (current-idle-time))))
-	      (> alert-threshold (ffloor (float-time duration))))
+              (> idle-seconds (/ alert-threshold 2))
+              (> elapsed alert-threshold))
       (alert
        msg
        :title (format "%s:%s:%s" (builder--instance-id) (buffer-name buffer) compile-result-message)
@@ -228,103 +320,48 @@ SEND-WHEN controls when a notification is sent."
 
     (with-current-buffer buffer
       (save-excursion
-	(setq buffer-read-only nil)
-	(goto-char (point-min))
-	(unless (eq (point-min) (re-search-forward "\\(^Compilation.*\n$\\|\n{2,}\\)"))
-	  (replace-match ""))
-	(goto-char (point-max))
-	(compilation-insert-annotation
-	 (format "\n--- %s completed in %.06fs at %s\n\n"
-		 compile-result-message (float-time duration)
-		 (format-time-string "%Y-%m-%d %H:%M:%S" end-at)))
-	 (setq buffer-read-only t)))))
+        (setq buffer-read-only nil)
+        (goto-char (point-min))
+        (when (re-search-forward "\\(^Compilation.*\n$\\|\n\\{2,\\}\\)" nil t)
+          (replace-match ""))
+        (goto-char (point-max))
+        (compilation-insert-annotation
+         (format "\n--- %s completed in %.06fs at %s\n\n"
+                 compile-result-message elapsed
+                 (format-time-string "%Y-%m-%d %H:%M:%S" end-at)))
+        (setq buffer-read-only t)))))
 
 (defun builder-reset-finish-hooks ()
   "Clear `compilation-finish-functions' in all compilation buffers."
   (interactive)
   (seq-do (lambda (it) (with-current-buffer it
-		 (setq-local compilation-finish-functions nil)))
-	     (mode-buffers 'compilation-mode)))
+                 (setq-local compilation-finish-functions nil
+                             builder--finish-hook-callbacks nil)))
+          (builder--mode-buffers 'compilation-mode)))
 
 (defun builder--buffer-for-command (command)
   "Return the name of a project compilation buffer that last ran COMMAND, or nil."
   (when-let* ((buf (seq-find (lambda (it) (with-current-buffer it
-				     (string-equal (string-trim (or (car compilation-arguments) ""))
-						    (string-trim command))))
-			 (mode-buffers-for-project :mode 'compilation-mode))))
+                                     (string-equal (string-trim (or (car compilation-arguments) ""))
+                                                   (string-trim command))))
+                             (builder--mode-buffers-for-project 'compilation-mode))))
     (buffer-name buf)))
 
 (defun builder--buffer-ran-command-p (buffer command)
   "Return non-nil if BUFFER last ran COMMAND."
   (with-current-buffer buffer
     (string-equal (string-trim (or (car compilation-arguments) ""))
-		  (string-trim command))))
+                  (string-trim command))))
 
 ;;;###autoload
 (defun builder-compile-project (&optional name command)
   "Compile the current project, optionally with a given NAME and COMMAND."
-  (let* ((project-root-directory (approximate-project-root))
-	 (start-at (current-time))
-	 ;; Step 1: select and confirm command
-	 (cc-result (builder--read-command command))
-	 (candidate (car cc-result))
-	 (compile-command (read-from-minibuffer "edit command => " (builder-candidate-command candidate)))
-	 (op-default-directory (or (builder-candidate-directory candidate) default-directory))
-	 ;; Step 2: select buffer, pre-seeding the one that last ran this command
-	 (prior-buf-name (builder--buffer-for-command compile-command))
-	 (compilation-buffer-candidates (builder--project-compilation-buffers :name name))
-	 (op-name (annotated-completing-read
-		   compilation-buffer-candidates
-		   :prompt "compilation buffer => "
-		   :require-match nil
-		   :initial-input prior-buf-name))
-	 (compile-buf (get-buffer op-name)))
-
-    (save-some-buffers
-     t
-     (lambda () (let ((filename (buffer-file-name)))
-		  (and filename (file-in-directory-p filename project-root-directory)))))
-
-    ;; Step 3: recompile if buffer already ran this command; prefix arg forces new compilation
-    (let ((active-buf
-	   (if (and compile-buf
-		    (not current-prefix-arg)
-		    (builder--buffer-ran-command-p compile-buf compile-command))
-	       (progn (with-current-buffer compile-buf (recompile)) compile-buf)
-	     (let ((default-directory op-default-directory))
-	       (compilation-start
-		compile-command
-		'compilation-mode
-		(compile-buffer-name op-name))))))
-
-      (with-current-buffer active-buf
-	(add-one-shot-hook :name (format "%s notification hook" op-name)
-	 :hook 'compilation-finish-functions
-	 :local t
-	 :make-unique t
-	 :args (compilation-buffer msg)
-	 :form (builder--compile-post-hook
-		compilation-buffer
-		msg
-		start-at
-		:process-name "sardis-notify"
-		:program "sardis"
-		:args '("notify" "send")
-		:send-when (or current-prefix-arg
-			       (not (get-buffer-window active-buf t))
-			       (< 10 (float-time (time-since (current-idle-time)))))))
-
-	(when-let* ((hook (builder-candidate-hook candidate)))
-	  (add-one-shot-hook :name (format "post-%s-hook-operation" op-name)
-	   :hook 'compilation-finish-functions
-	   :make-unique t
-	   :local t
-	   :args (compilation-buffer msg)
-	   :form (funcall hook compilation-buffer msg)))
-
-	(let ((op-window (get-buffer-window (current-buffer) (selected-frame))))
-	  (if op-window (select-window op-window)
-	    (switch-to-buffer-other-window (current-buffer))))))))
+  (interactive)
+  (let ((active-buf (builder-select command :edit t :buffer-name name)))
+    (if-let* ((op-window (get-buffer-window active-buf (selected-frame))))
+        (select-window op-window)
+      (switch-to-buffer-other-window active-buf))
+    active-buf))
 
 ;;;###autoload
 (defun builder-change-directory ()
@@ -336,7 +373,7 @@ SEND-WHEN controls when a notification is sent."
                         :candidates (seq-uniq
                                      (append (list compilation-directory default-directory)
                                              (annotated-completing-read--directory-default-candidates)
-                                             (f-directories (approximate-project-root))))
+                                             (f-directories (builder--project-root))))
                         :prompt "in directory =>> ")
                        compilation-directory
                        default-directory)))
@@ -403,7 +440,7 @@ TABLE supplies the candidates; otherwise they are generated."
 			new-candidate))))
     (cons candidate candidates)))
 
-(cl-defun builder--project-compilation-buffers (&optional &key name (project (approximate-project-name)))
+(cl-defun builder--project-compilation-buffers (&optional &key name (project (builder--project-name)))
   "Return a hash table of candidate compilation buffer names for PROJECT.
 NAME optionally restricts the buffers considered."
   (let ((buffer-table (map-into
@@ -415,7 +452,7 @@ NAME optionally restricts the buffers considered."
                                                   compilation-num-errors-found
                                                   (builder--buffer-line-count it)
                                                   (string-trim (or (car compilation-arguments) ""))))))
-                                (mode-buffers-for-project :mode 'compilation-mode))
+                                (builder--mode-buffers-for-project 'compilation-mode))
                        '(hash-table :test equal)))
         (default-names (list "push" "gen" "buf" "benchmark" "check" "compile" "run" "lint" "test" "build")))
     (when name
@@ -567,7 +604,20 @@ call `builder-add-candidates'."
 (defvar builder--cache-bypass nil
   "Disables the compilation candidate cache (per-buffer).")
 
-(create-toggle-functions builder--cache-bypass)
+(defun turn-on-builder--cache-bypass ()
+  "Enable `builder--cache-bypass'."
+  (interactive)
+  (setq builder--cache-bypass t))
+
+(defun turn-off-builder--cache-bypass ()
+  "Disable `builder--cache-bypass'."
+  (interactive)
+  (setq builder--cache-bypass nil))
+
+(defun toggle-builder--cache-bypass ()
+  "Toggle `builder--cache-bypass'."
+  (interactive)
+  (setq builder--cache-bypass (not builder--cache-bypass)))
 
 (defun builder--get-candidates (&optional directory command)
   "Generate candidate compilation commands based on mode and directory.
@@ -579,7 +629,7 @@ used to narrow the candidates."
   (unless (or builder--cache-bypass
 	      builder--cached-candidates)
     (require 'builder-tasks)
-    (let* ((project-root-directory (approximate-project-root))
+    (let* ((project-root-directory (builder--project-root))
 	   (project-name (file-name-nondirectory project-root-directory))
 	   (default-directory (or directory default-directory))
            (directories (seq-uniq
@@ -587,7 +637,7 @@ used to narrow the candidates."
 			     (annotated-completing-read--directory-parents default-directory project-root-directory)
 			     (seq-map #'f-full
 				      (seq-filter #'file-directory-p
-						 (seq-keep #'builder--buffer-directory (approximate-project-buffers)))))))
+						 (seq-keep #'builder--buffer-directory (builder--project-buffers)))))))
 	   (operation-table (make-hash-table :test #'equal)))
 
       (when command

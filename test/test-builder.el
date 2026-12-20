@@ -558,7 +558,7 @@
 
 (ert-deftest builder-test/buffer-for-command-nil-when-no-match ()
   "`builder--buffer-for-command' returns nil when no buffer ran the command."
-  (cl-letf (((symbol-function 'mode-buffers-for-project) (lambda (&rest _) nil)))
+  (cl-letf (((symbol-function 'builder--mode-buffers-for-project) (lambda (&rest _) nil)))
     (should (null (builder--buffer-for-command "make test")))))
 
 (ert-deftest builder-test/buffer-for-command-returns-name-of-matching-buffer ()
@@ -567,7 +567,7 @@
     (let ((buf (current-buffer)))
       (rename-buffer "*test-compile*" t)
       (setq-local compilation-arguments '("cargo test"))
-      (cl-letf (((symbol-function 'mode-buffers-for-project)
+      (cl-letf (((symbol-function 'builder--mode-buffers-for-project)
                  (lambda (&rest _) (list buf))))
         (should (equal "*test-compile*" (builder--buffer-for-command "cargo test")))))))
 
@@ -625,7 +625,7 @@ so callers no longer need to look it back up with `map-elt'."
   (with-temp-buffer
     (compilation-mode)
     (setq-local compilation-finish-functions (list (lambda () nil)))
-    (cl-letf (((symbol-function 'mode-buffers)
+    (cl-letf (((symbol-function 'builder--mode-buffers)
                (lambda (_mode) (list (current-buffer)))))
       (builder-reset-finish-hooks))
     (should (null compilation-finish-functions))))
@@ -1390,7 +1390,7 @@ or a resolved-but-unsuccessful result alike."
          started-cmd
          started-dir)
     (unwind-protect
-        (cl-letf (((symbol-function 'approximate-project-root) (lambda () "/tmp/"))
+        (cl-letf (((symbol-function 'builder--project-root) (lambda () "/tmp/"))
                   ((symbol-function 'builder--read-command)
                    (lambda (&rest _) (cons cand (make-hash-table :test #'equal))))
                   ((symbol-function 'read-from-minibuffer)
@@ -1438,7 +1438,7 @@ or a resolved-but-unsuccessful result alike."
          (build-dir (expand-file-name "build" temp-dir))
          (noninteractive nil))
     (unwind-protect
-        (cl-letf (((symbol-function 'approximate-project-root) (lambda () temp-dir)))
+        (cl-letf (((symbol-function 'builder--project-root) (lambda () temp-dir)))
           (with-temp-file main-file
             (insert ";;; -*- lexical-binding: t; -*-\n"
                     "(defun builder-test-pkg-op-fn (x) (1+ x))\n"
@@ -1466,7 +1466,7 @@ or a resolved-but-unsuccessful result alike."
          (had-pkg-recipe (featurep 'package-recipe))
          built-archive)
     (unwind-protect
-        (cl-letf (((symbol-function 'approximate-project-root) (lambda () temp-dir))
+        (cl-letf (((symbol-function 'builder--project-root) (lambda () temp-dir))
                   ((symbol-function 'checkdoc-current-buffer) #'ignore)
                   ((symbol-function 'package-lint-buffer) (lambda () nil))
                   ((symbol-function 'call-process) (lambda (&rest _) 0))
@@ -1671,7 +1671,7 @@ or a resolved-but-unsuccessful result alike."
             (insert ";;; -*- lexical-binding: t; -*-\n"
                     "(defun test-fn ()\n  \"Docstring.\"\n  t)\n"
                     (format "(provide '%s)\n" pkg-name)))
-          (cl-letf (((symbol-function 'approximate-project-root) (lambda () temp-dir))
+          (cl-letf (((symbol-function 'builder--project-root) (lambda () temp-dir))
                     ((symbol-function 'byte-compile-file) (lambda (_) t)))
             (should (builder-elisp-package-preflight temp-dir))))
       (when-let* ((buf (find-buffer-visiting main-file)))
@@ -1690,9 +1690,9 @@ or a resolved-but-unsuccessful result alike."
                  (lambda (feature &rest args)
                    (push (list 'require feature) events)
                    (apply orig-require feature args)))
-                ((symbol-function 'approximate-project-root)
+                ((symbol-function 'builder--project-root)
                  (lambda () default-directory))
-                ((symbol-function 'approximate-project-buffers)
+                ((symbol-function 'builder--project-buffers)
                  (lambda () nil))
                 ((symbol-function 'annotated-completing-read--directory-parents)
                  (lambda (dir _root) (list dir))))
