@@ -24,7 +24,6 @@
 (require 'annotated-completing-read)
 
 (declare-function alert "alert" (message &rest args))
-(declare-function async-start-process "async" (name program finish-func &rest program-args))
 (declare-function projectile-project-root "projectile")
 (declare-function projectile-project-name "projectile")
 (declare-function projectile-project-buffers "projectile")
@@ -125,6 +124,9 @@ MODE defaults to `major-mode' of the calling buffer."
 (defvar-local builder--finish-hook-callbacks nil
   "One-shot callbacks run when compilation finishes in this buffer.")
 
+(defvar-local builder--post-hook-alerted nil
+  "Non-nil when `builder--compile-post-hook' already alerted for this run.")
+
 (defun builder--run-finish-hook-callbacks (buffer msg)
   "Run and clear one-shot finish callbacks in BUFFER with MSG."
   (let ((callbacks (with-current-buffer buffer
@@ -141,7 +143,7 @@ MODE defaults to `major-mode' of the calling buffer."
   (with-current-buffer buffer
     (push fn builder--finish-hook-callbacks)
     (add-hook 'compilation-finish-functions
-              #'builder--run-finish-hook-callbacks nil t)))
+              #'builder--run-finish-hook-callbacks -10 t)))
 
 
 (defun builder--find-candidate (target table)
@@ -246,6 +248,9 @@ BUFFER-NAME specifies an optional custom compilation buffer name."
             (notify-threshold
              (or (builder-candidate-notification-threshold candidate) 120)))
 
+        (with-current-buffer active-buf
+          (setq-local builder--post-hook-alerted nil))
+
         (builder--add-finish-hook
          active-buf
          (lambda (compilation-buffer msg)
@@ -253,9 +258,6 @@ BUFFER-NAME specifies an optional custom compilation buffer name."
             compilation-buffer
             msg
             start-at
-            :process-name "sardis-notify"
-            :program "sardis"
-            :args '("notify" "send")
             :notification-threshold notify-threshold
             :send-when (or force-notify
                            (not (get-buffer-window active-buf t))
@@ -274,14 +276,13 @@ BUFFER-NAME specifies an optional custom compilation buffer name."
   (builder-select))
 
 (cl-defun builder--compile-post-hook
-    (buffer compile-result-message started-at &optional &key process-name program args send-when
+    (buffer compile-result-message started-at &optional &key send-when
      (alert-threshold 60)
      (notification-threshold 120))
   "Report the result of a finished compilation in BUFFER.
 COMPILE-RESULT-MESSAGE is the termination string and STARTED-AT is when
-the compilation began.  PROCESS-NAME, PROGRAM and ARGS describe the run.
-ALERT-THRESHOLD and NOTIFICATION-THRESHOLD are durations in seconds;
-SEND-WHEN controls when a notification is sent."
+the compilation began.  ALERT-THRESHOLD and NOTIFICATION-THRESHOLD are
+durations in seconds; SEND-WHEN forces sending an alert."
   (let* ((end-at (current-time))
          (duration (time-subtract end-at started-at))
          (elapsed (float-time duration))
@@ -289,34 +290,31 @@ SEND-WHEN controls when a notification is sent."
                            (float-time idle)
                          0.0))
          (compile-result-message (string-trim compile-result-message))
+         (severity (if (string-match-p "\\`finished\\b" compile-result-message)
+                       'normal
+                     'high))
+         (persistent (or (> elapsed notification-threshold)
+                         (> idle-seconds alert-threshold)))
          (msg (format "build %s in %.06fs -- %s"
                       compile-result-message
                       elapsed
                       (with-current-buffer buffer
                         (string-trim (or (car compilation-arguments) ""))))))
 
-    (when (or send-when
-              (> idle-seconds alert-threshold)
-              (and (> elapsed notification-threshold) process-name program args))
-
-      (apply #'async-start-process
-             process-name
-             program
-             (lambda (out)
-               (message "INFO: notify process for %s completed [%s] with %s"
-                        (buffer-name buffer) out compile-result-message))
-             (append args (list (format "<%s> %s -- %s"
-                                        (builder--instance-id)
-                                        (buffer-name buffer)
-                                        msg)))))
-
-    (when (or send-when
-              (> idle-seconds (/ alert-threshold 2))
-              (> elapsed alert-threshold))
+    (when (and (fboundp 'alert)
+               (or send-when
+                   (> idle-seconds (/ alert-threshold 2))
+                   (> elapsed alert-threshold)
+                   (> elapsed notification-threshold)))
       (alert
        msg
        :title (format "%s:%s:%s" (builder--instance-id) (buffer-name buffer) compile-result-message)
-       :buffer buffer))
+       :buffer buffer
+       :category 'builder
+       :severity severity
+       :persistent persistent)
+      (with-current-buffer buffer
+        (setq-local builder--post-hook-alerted t)))
 
     (with-current-buffer buffer
       (save-excursion

@@ -155,7 +155,6 @@ Set to `error' to fail `builder-elisp-check-package' on violations."
     org-docsgen
     orgx
     overmark
-    sardis
     sprite
     sprite-mcp
     tailscale

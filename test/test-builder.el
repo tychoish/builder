@@ -1836,8 +1836,7 @@ or a resolved-but-unsuccessful result alike."
         (started '(0 999 0 0)))
     (cl-letf (((symbol-function 'current-time) (lambda () now))
               ((symbol-function 'current-idle-time) (lambda () nil))
-              ((symbol-function 'alert) #'ignore)
-              ((symbol-function 'async-start-process) #'ignore))
+              ((symbol-function 'alert) #'ignore))
       ;; Buffer with a Compilation header and blank line.
       (with-temp-buffer
         (compilation-mode)
@@ -1863,66 +1862,95 @@ or a resolved-but-unsuccessful result alike."
           (should (string-match-p "--- finished completed in 1\\.000000s at" content)))))))
 
 (ert-deftest builder-test/compile-post-hook-thresholds ()
-  "`builder--compile-post-hook' triggers alerts and notifications by thresholds."
+  "`builder--compile-post-hook' emits direct alerts without spawning sardis."
   (let ((now '(0 1000 0 0))
         alert-calls
-        notify-calls)
+        proc-calls)
     (cl-letf (((symbol-function 'current-time) (lambda () now))
               ((symbol-function 'alert)
                (lambda (msg &rest args)
                  (push (list msg args) alert-calls)))
+              ((symbol-function 'start-process)
+               (lambda (&rest args)
+                 (push args proc-calls)
+                 nil))
               ((symbol-function 'async-start-process)
-               (lambda (name prog _cb &rest args)
-                 (push (list name prog args) notify-calls))))
+               (lambda (&rest args)
+                 (push args proc-calls)
+                 nil)))
       (with-temp-buffer
         (compilation-mode)
         (setq-local compilation-arguments '("cargo test"))
-        ;; 1. Active user (idle=nil), short duration (1s): neither fires.
+        ;; 1. Active user (idle=nil), short duration (1s): does not fire.
         (cl-letf (((symbol-function 'current-idle-time) (lambda () nil)))
           (builder--compile-post-hook
            (current-buffer) "finished" '(0 999 0 0)
-           :process-name "notify" :program "sardis" :args '("notify" "send")
            :alert-threshold 60 :notification-threshold 120)
           (should (null alert-calls))
-          (should (null notify-calls)))
+          (should-not builder--post-hook-alerted))
         ;; 2. Active user (idle=nil), duration > alert-threshold (70s), < notify (120s).
-        (setq alert-calls nil notify-calls nil)
+        (setq alert-calls nil)
         (cl-letf (((symbol-function 'current-idle-time) (lambda () nil)))
           (builder--compile-post-hook
            (current-buffer) "finished" '(0 930 0 0)
-           :process-name "notify" :program "sardis" :args '("notify" "send")
            :alert-threshold 60 :notification-threshold 120)
           (should (= (length alert-calls) 1))
-          (should (null notify-calls)))
-        ;; 3. Active user (idle=nil), duration > notification-threshold (130s): both fire.
-        (setq alert-calls nil notify-calls nil)
+          (let ((plist (cadr (car alert-calls))))
+            (should (eq (plist-get plist :category) 'builder))
+            (should (eq (plist-get plist :severity) 'normal))
+            (should-not (plist-get plist :persistent)))
+          (should builder--post-hook-alerted))
+        ;; 3. Active user (idle=nil), duration > notification-threshold (130s): persistent.
+        (setq alert-calls nil builder--post-hook-alerted nil)
         (cl-letf (((symbol-function 'current-idle-time) (lambda () nil)))
           (builder--compile-post-hook
-           (current-buffer) "finished" '(0 870 0 0)
-           :process-name "notify" :program "sardis" :args '("notify" "send")
+           (current-buffer) "exited abnormally with code 1" '(0 870 0 0)
            :alert-threshold 60 :notification-threshold 120)
           (should (= (length alert-calls) 1))
-          (should (= (length notify-calls) 1)))
-        ;; 4. Idle > 30s (35s) and <= 60s, short duration (1s): only alert fires.
-        (setq alert-calls nil notify-calls nil)
+          (let ((plist (cadr (car alert-calls))))
+            (should (eq (plist-get plist :category) 'builder))
+            (should (eq (plist-get plist :severity) 'high))
+            (should (plist-get plist :persistent))))
+        ;; 4. Idle > 30s (35s) and <= 60s, short duration (1s): non-persistent alert.
+        (setq alert-calls nil builder--post-hook-alerted nil)
         (cl-letf (((symbol-function 'current-idle-time)
                    (lambda () (seconds-to-time 35))))
           (builder--compile-post-hook
            (current-buffer) "finished" '(0 999 0 0)
-           :process-name "notify" :program "sardis" :args '("notify" "send")
            :alert-threshold 60 :notification-threshold 120)
           (should (= (length alert-calls) 1))
-          (should (null notify-calls)))
-        ;; 5. Idle > 60s (65s), short duration (1s): both alert and notify fire.
-        (setq alert-calls nil notify-calls nil)
+          (should-not (plist-get (cadr (car alert-calls)) :persistent)))
+        ;; 5. Idle > 60s (65s), short duration (1s): persistent alert.
+        (setq alert-calls nil builder--post-hook-alerted nil)
         (cl-letf (((symbol-function 'current-idle-time)
                    (lambda () (seconds-to-time 65))))
           (builder--compile-post-hook
            (current-buffer) "finished" '(0 999 0 0)
-           :process-name "notify" :program "sardis" :args '("notify" "send")
            :alert-threshold 60 :notification-threshold 120)
           (should (= (length alert-calls) 1))
-          (should (= (length notify-calls) 1)))))))
+          (should (plist-get (cadr (car alert-calls)) :persistent)))
+        (should (null proc-calls))))))
+
+(ert-deftest builder-test/compile-post-hook-deduplicates-mode-alert ()
+  "`builder-alert-after-finish-in-background' skips buffers already alerted."
+  (let (alert-calls)
+    (cl-letf (((symbol-function 'alert)
+               (lambda (msg &rest args)
+                 (push (cons msg args) alert-calls)))
+              ((symbol-function 'get-buffer-window) (lambda (&rest _) nil)))
+      (with-temp-buffer
+        (compilation-mode)
+        (setq-local compilation-arguments '("make check"))
+        ;; When post-hook already alerted, builder-mode skips duplicate.
+        (setq-local builder--post-hook-alerted t)
+        (builder-alert-after-finish-in-background (current-buffer) "finished")
+        (should (null alert-calls))
+        (should-not builder--post-hook-alerted)
+        ;; Subsequent plain compilation (or after clear) alerts normally.
+        (builder--clear-post-hook-alerted)
+        (builder-alert-after-finish-in-background (current-buffer) "finished")
+        (should (= (length alert-calls) 1))
+        (should (eq (plist-get (cdr (car alert-calls)) :category) 'builder))))))
 
 (ert-deftest builder-test/select-forwards-notification-threshold ()
   "`builder-select' forwards `:notification-threshold' to `builder--compile-post-hook'."

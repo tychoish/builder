@@ -174,15 +174,27 @@ COL and LEVEL are optional subexpressions."
 (define-obsolete-function-alias 'colorize-compilation-buffer
   #'builder-colorize-compilation-buffer "0.1.0")
 
+(defvar builder--post-hook-alerted)
+
+(defun builder--clear-post-hook-alerted (&rest _)
+  "Reset `builder--post-hook-alerted' when a new compilation starts."
+  (setq-local builder--post-hook-alerted nil))
+
 ;;;###autoload
 (defun builder-alert-after-finish-in-background (buf str)
   "Send an alert notification when BUF finishes compilation in the background.
 STR is the termination status string."
-  (when (and (fboundp 'alert)
-             (buffer-live-p buf)
-             (or (not (get-buffer-window buf 'visible))
-                 (not (frame-focus-state))))
-    (alert str :buffer buf :title (buffer-name buf))))
+  (when (buffer-live-p buf)
+    (let ((already-alerted (and (boundp 'builder--post-hook-alerted)
+                                (buffer-local-value 'builder--post-hook-alerted buf))))
+      (when already-alerted
+        (with-current-buffer buf
+          (setq-local builder--post-hook-alerted nil)))
+      (when (and (not already-alerted)
+                 (fboundp 'alert)
+                 (or (not (get-buffer-window buf 'visible))
+                     (not (frame-focus-state))))
+        (alert str :buffer buf :title (buffer-name buf) :category 'builder)))))
 
 (define-obsolete-function-alias 'alert-after-finish-in-background
   #'builder-alert-after-finish-in-background "0.1.0")
@@ -289,6 +301,7 @@ retain the usual window selection behavior."
 
         ;; 3. Finish notification hook
         (when builder-mode-enable-finish-alerts
+          (add-hook 'compilation-start-hook #'builder--clear-post-hook-alerted)
           (add-hook 'compilation-finish-functions #'builder-alert-after-finish-in-background))
 
         ;; 4. Output buffer scrolling and line length
@@ -331,6 +344,7 @@ retain the usual window selection behavior."
     (when builder-mode-enable-colorization
       (remove-hook 'compilation-filter-hook #'builder-colorize-compilation-buffer))
     (when builder-mode-enable-finish-alerts
+      (remove-hook 'compilation-start-hook #'builder--clear-post-hook-alerted)
       (remove-hook 'compilation-finish-functions #'builder-alert-after-finish-in-background))
     (when builder-mode-override-read-command
       (advice-remove 'compilation-read-command #'builder-compilation-read-command))
