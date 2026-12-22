@@ -500,6 +500,28 @@
           (accept-process-output nil 0.1)))
       (should (equal (plist-get result :status) "ok")))))
 
+(ert-deftest builder-test/mcp-preflight-defaults-to-async-isolated ()
+  "`elisp_preflight' defaults to non-blocking isolated execution."
+  (builder-tools-test--with-dir base
+    (let* ((root (expand-file-name "demo/" base))
+           (tool (map-elt (mcpkit-service-tools (mcpkit-get-service 'builder))
+                          "elisp_preflight"))
+           (policy (mcpkit-tool-task-support tool))
+           result)
+      (should (funcall policy nil))
+      (should (funcall policy '(:isolated t)))
+      (should-not (funcall policy '(:isolated :json-false)))
+      (should-not (funcall policy '(:isolated nil)))
+      (builder-tools-test--package root "demo")
+      (funcall (mcpkit-tool-handler tool)
+               (list :directory root :tools ["parens"])
+               (lambda (err res) (setq result (or err res))))
+      (should-not result)
+      (let ((deadline (+ (float-time) 20)))
+        (while (and (not result) (< (float-time) deadline))
+          (accept-process-output nil 0.1)))
+      (should (equal (plist-get result :status) "ok")))))
+
 (ert-deftest builder-test/mcp-test-child-failure-calls-back ()
   "A child that exits or fails to spawn reports an error once."
   (let* ((tool (map-elt (mcpkit-service-tools (mcpkit-get-service 'builder))

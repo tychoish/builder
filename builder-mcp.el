@@ -46,6 +46,31 @@
   (when (fboundp 'mcpkit-on-cancel)
     (mcpkit-on-cancel fn)))
 
+(defun builder-mcp--run-batch-async (form done &optional transform)
+  "Evaluate FORM in a fast async batch subprocess and invoke DONE.
+When TRANSFORM is non-nil, apply it to the raw result before calling DONE.
+Registers a task cancellation hook via `builder-mcp--on-cancel'."
+  (let ((cancelled nil)
+        (proc nil))
+    (builder-mcp--on-cancel
+     (lambda ()
+       (setq cancelled t)
+       (when (process-live-p proc)
+         (kill-process proc))))
+    (unless cancelled
+      (setq proc
+            (builder-emacs-conf--fast-batch-eval-async
+             form
+             (lambda (result)
+               (unless cancelled
+                 (if (and (listp result)
+                          (eq (plist-get result :mcp-error) t))
+                     (funcall done (plist-get result :error) nil)
+                   (funcall done nil
+                            (if transform
+                                (funcall transform result)
+                              result))))))))))
+
 (defgroup builder-mcp nil
   "Model Context Protocol service for builder."
   :group 'builder
@@ -66,6 +91,7 @@
                   :properties (:directory (:type "string" :description "Project root directory (defaults to current)")
                                :command (:type "string" :description "Optional command filter or rerun command"))
                   :required [])
+  :blocking t
   (let* ((dir (or (plist-get args :directory) default-directory))
          (cmd (plist-get args :command))
          (table (builder--get-candidates dir cmd)))
@@ -161,30 +187,75 @@
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Tool 4: await_build
 
+(defun builder-mcp--await-result (buf-name proc start-time)
+  "Return completion payload for PROC in BUF-NAME started at START-TIME."
+  (let ((exit (process-exit-status proc)))
+    (list :buffer_name buf-name
+          :status (if (zerop exit) "finished" "failed")
+          :exit_status exit
+          :elapsed_seconds (- (float-time) start-time))))
+
 (mcpkit-register-tool 'await_build 'builder
   :description "Wait for a compilation buffer process to exit with a timeout."
   :input-schema '(:type "object"
                   :properties (:buffer_name (:type "string" :description "Compilation buffer name")
                                :timeout_seconds (:type "number" :description "Timeout in seconds (default 30)"))
                   :required ["buffer_name"])
+  :async t
   (let* ((buf-name (plist-get args :buffer_name))
          (timeout (or (plist-get args :timeout_seconds) 30))
          (buf (get-buffer buf-name)))
-    (if (null buf)
-        (list :buffer_name buf-name :status "not_found" :error "Buffer not found")
-      (let ((proc (get-buffer-process buf)))
-        (if (null proc)
-            (list :buffer_name buf-name :status "finished" :message "No active process in buffer")
-          (let ((start-time (float-time)))
-            (while (and (process-live-p proc)
-                        (< (- (float-time) start-time) timeout))
-              (accept-process-output proc 0.2))
-            (if (process-live-p proc)
-                (list :buffer_name buf-name :status "timeout" :message (format "Timed out after %s seconds" timeout))
-              (list :buffer_name buf-name
-                    :status (if (zerop (process-exit-status proc)) "finished" "failed")
-                    :exit_status (process-exit-status proc)
-                    :elapsed_seconds (- (float-time) start-time)))))))))
+    (cond
+     ((null buf)
+      (funcall done nil
+               (list :buffer_name buf-name :status "not_found" :error "Buffer not found")))
+     ((null (get-buffer-process buf))
+      (funcall done nil
+               (list :buffer_name buf-name :status "finished" :message "No active process in buffer")))
+     (t
+      (let* ((proc (get-buffer-process buf))
+             (start-time (float-time)))
+        (if (not (process-live-p proc))
+            (funcall done nil (builder-mcp--await-result buf-name proc start-time))
+          (let* ((finished nil)
+                 (timer nil)
+                 (watcher nil)
+                 (cleanup
+                  (lambda ()
+                    (when timer
+                      (cancel-timer timer)
+                      (setq timer nil))
+                    (when (and watcher (processp proc))
+                      (ignore-errors (remove-function (process-sentinel proc) watcher))
+                      (setq watcher nil))))
+                 (finish
+                  (lambda (payload)
+                    (unless finished
+                      (setq finished t)
+                      (funcall cleanup)
+                      (funcall done nil payload)))))
+            (setq watcher
+                  (lambda (p _event)
+                    (when (and (eq p proc) (not (process-live-p proc)))
+                      (funcall finish (builder-mcp--await-result buf-name proc start-time)))))
+            (add-function :after (process-sentinel proc) watcher)
+            (setq timer
+                  (run-with-timer
+                   timeout nil
+                   (lambda ()
+                     (if (process-live-p proc)
+                         (funcall finish
+                                  (list :buffer_name buf-name
+                                        :status "timeout"
+                                        :message (format "Timed out after %s seconds" timeout)))
+                       (funcall finish (builder-mcp--await-result buf-name proc start-time))))))
+            (builder-mcp--on-cancel
+             (lambda ()
+               (unless finished
+                 (setq finished t)
+                 (funcall cleanup))))
+            (unless (process-live-p proc)
+              (funcall finish (builder-mcp--await-result buf-name proc start-time))))))))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Tool 5: list_buffers
@@ -217,20 +288,26 @@
   :input-schema '(:type "object"
                   :properties (:file (:type "string" :description "Path to Elisp file (relative to Emacs dir or absolute)"))
                   :required ["file"])
+  :async t
   (let* ((file (plist-get args :file))
-         (start-time (float-time))
-         (ok (builder-emacs-conf-byte-compile-and-delete-artifact file))
-         (duration (* 1000.0 (- (float-time) start-time)))
-         (log (with-current-buffer (get-buffer-create "*Compile-Log*")
-                (save-excursion
-                  (goto-char (point-max))
-                  (forward-line -20)
-                  (buffer-substring-no-properties (point) (point-max))))))
-    (list :file file
-          :status (if ok "ok" "error")
-          :success (if ok t :json-false)
-          :duration_ms duration
-          :log log)))
+         (expanded (expand-file-name file user-emacs-directory))
+         (start-time (float-time)))
+    (builder-mcp--run-batch-async
+     `(builder-emacs-conf--do-byte-compile-check ,expanded)
+     done
+     (lambda (result)
+       (let* ((duration (* 1000.0 (- (float-time) start-time)))
+              (ok (and (consp result) (car result)))
+              (log (cond ((consp result) (or (cdr result) ""))
+                         ((and (listp result) (plist-get result :error))
+                          (plist-get result :error))
+                         (t ""))))
+         (builder-emacs-conf--report-log "*Compile-Log*" log)
+         (list :file file
+               :status (if ok "ok" "error")
+               :success (if ok t :json-false)
+               :duration_ms duration
+               :log log))))))
 
 (when (fboundp (quote mcpkit-register-tool-alias))
   (mcpkit-register-tool-alias "byte_compile" "builder_byte_compile"))
@@ -324,6 +401,7 @@
   :input-schema '(:type "object"
                   :properties (:file (:type "string" :description "Path to Elisp file to load"))
                   :required ["file"])
+  :blocking t
   (let* ((file (plist-get args :file)))
     (unless (and file (file-exists-p file))
       (user-error "File does not exist: %s" file))
@@ -347,11 +425,11 @@
 
 (defun builder-mcp--flag (args key default)
   "Return the boolean ARGS value for KEY, or DEFAULT when absent.
-JSON false arrives as `:json-false'."
-  (let ((value (plist-get args key)))
-    (cond ((eq value :json-false) nil)
-          ((null value) default)
-          (t t))))
+Handles both `:json-false' and JSON `false' decoded as `nil'."
+  (if (not (plist-member args key))
+      default
+    (let ((value (plist-get args key)))
+      (and value (not (eq value :json-false)) t))))
 
 (defun builder-mcp--directory (args)
   "Return the :directory in ARGS, or `default-directory'."
@@ -366,7 +444,7 @@ JSON false arrives as `:json-false'."
     dir))
 
 (mcpkit-register-tool 'elisp_preflight 'builder
-  :description "Lint an Elisp package in one in-process call: check-parens, byte-compile, checkdoc, package-lint and relint (when installed), plus builder static checks. Returns structured findings (file, line, severity, message, tool); line 0 means unknown. Only errors fail the run; tools not installed are listed under skipped. Results are cached per file, so re-running after an edit is fast (`cached' counts answered checks; pass cache=false to force). isolated=true runs it in a fresh subprocess instead (slower, immune to this session's state). strict=true enables all byte-compiler warnings (including free-vars and docstrings-wide) and fails on warnings to match CI."
+  :description "Lint an Elisp package: check-parens, byte-compile, checkdoc, package-lint and relint (when installed), plus builder static checks. Returns structured findings (file, line, severity, message, tool); line 0 means unknown. Only errors fail the run; tools not installed are listed under skipped. Defaults to isolated=true (non-blocking fresh subprocess, immune to this session's state). Pass isolated=false to opt into the faster cached in-process check (`cached' counts answered checks; pass cache=false to force). strict=true enables all byte-compiler warnings (including free-vars and docstrings-wide) and fails on warnings to match CI."
   :input-schema '(:type "object"
                   :properties (:directory (:type "string" :description "Package root (defaults to the daemon's default-directory)")
                                :files (:type "array" :items (:type "string")
@@ -375,34 +453,23 @@ JSON false arrives as `:json-false'."
                                        :items (:type "string"
                                                :enum ["parens" "compile" "checkdoc" "package-lint" "relint" "static"])
                                        :description "Subset of checks to run (default all)")
-                               :cache (:type "boolean" :description "Reuse findings for unchanged files (default true)")
-                               :isolated (:type "boolean" :description "Run in a fresh emacs subprocess (default false)")
+                               :cache (:type "boolean" :description "Reuse findings for unchanged files when isolated=false (default true)")
+                               :isolated (:type "boolean" :description "Run in a fresh emacs subprocess (default true)")
                                :strict (:type "boolean" :description "Treat all byte-compile warnings including free-vars and docstrings-wide as errors (default false)"))
                   :required [])
   :async t
-  :task-support (lambda (a) (builder-mcp--flag a :isolated nil))
+  :task-support (lambda (a) (builder-mcp--flag a :isolated t))
   (require 'builder-elisp-check)
   (let ((dir (builder-mcp--directory args))
         (files (builder-mcp--list (plist-get args :files)))
         (tools (mapcar #'intern (builder-mcp--list (plist-get args :tools))))
         (strict (builder-mcp--flag args :strict nil)))
-    (if (builder-mcp--flag args :isolated nil)
-        (let ((cancelled nil)
-              (proc nil))
-          (builder-mcp--on-cancel
-           (lambda ()
-             (setq cancelled t)
-             (when (process-live-p proc)
-               (kill-process proc))))
-          (unless cancelled
-            (setq proc
-                  (builder-emacs-conf--fast-batch-eval-async
-                   `(progn (require 'builder-elisp-check)
-                           (let ((builder-elisp-check-use-cache nil))
-                             (builder-elisp-check-package ,dir :files ',files :tools ',tools :strict ,strict)))
-                   (lambda (result)
-                     (unless cancelled
-                       (funcall done nil result)))))))
+    (if (builder-mcp--flag args :isolated t)
+        (builder-mcp--run-batch-async
+         `(progn (require 'builder-elisp-check)
+                 (let ((builder-elisp-check-use-cache nil))
+                   (builder-elisp-check-package ,dir :files ',files :tools ',tools :strict ,strict)))
+         done)
       (let ((builder-elisp-check-use-cache (builder-mcp--flag args :cache t)))
         (funcall done nil
                  (builder-elisp-check-package dir :files files :tools tools :strict strict))))))
@@ -466,32 +533,56 @@ JSON false arrives as `:json-false'."
                                :action (:type "string" :enum ["build" "clean" "rebuild"]
                                         :description "build (default), clean, or clean then build"))
                   :required [])
-  (let* ((default-directory (file-name-as-directory
-                             (expand-file-name (builder-mcp--directory args))))
-         (action (or (plist-get args :action) "build"))
-         (noninteractive nil)
-         artifact)
+  :async t
+  (let* ((dir (file-name-as-directory
+               (expand-file-name (builder-mcp--directory args))))
+         (action (or (plist-get args :action) "build")))
     (unless (member action '("build" "clean" "rebuild"))
       (user-error "Unknown action: %s" action))
-    (when (member action '("clean" "rebuild"))
-      (builder-elisp-package-clean))
-    (when (member action '("build" "rebuild"))
-      (builder-elisp-package-build)
-      (setq artifact (car (seq-sort-by (lambda (f) (float-time (file-attribute-modification-time
-                                                                  (file-attributes f))))
-                                       #'> (file-expand-wildcards
-                                            (expand-file-name "build/packages/*.tar")))))
-      (unless artifact (user-error "Build produced no archive")))
-    (list :status "ok" :action action :directory default-directory :artifact artifact)))
+    (builder-mcp--run-batch-async
+     `(condition-case err
+          (let ((default-directory ,dir)
+                (noninteractive nil)
+                artifact)
+            (when (member ,action '("clean" "rebuild"))
+              (builder-elisp-package-clean))
+            (when (member ,action '("build" "rebuild"))
+              (builder-elisp-package-build)
+              (setq artifact
+                    (car (seq-sort-by
+                          (lambda (f)
+                            (float-time (file-attribute-modification-time
+                                         (file-attributes f))))
+                          #'> (file-expand-wildcards
+                               (expand-file-name "build/packages/*.tar")))))
+              (unless artifact
+                (user-error "Build produced no archive")))
+            (list :status "ok" :action ,action :directory ,dir :artifact artifact))
+        (error (list :mcp-error t :error (error-message-string err))))
+     done)))
 
 (mcpkit-register-tool 'builder_package_unused 'builder
   :description "Audit packages installed under package-user-dir that are not in the dependency closure of package-selected-packages and the use-package declarations in init files."
   :input-schema '(:type "object" :properties () :required [])
+  :async t
   (ignore args)
-  (let ((unused (builder-package-unused package-selected-packages)))
-    (list :status "ok"
-          :unused_count (length unused)
-          :unused_packages (vconcat (mapcar #'symbol-name unused)))))
+  (let ((selected (bound-and-true-p package-selected-packages))
+        (pkg-dir (and (boundp 'package-user-dir) package-user-dir))
+        (emacs-dir user-emacs-directory))
+    (builder-mcp--run-batch-async
+     `(condition-case err
+          (let ((package-user-dir ,pkg-dir)
+                (user-emacs-directory ,emacs-dir)
+                (package-alist nil))
+            (require 'package)
+            (when (and package-user-dir (file-directory-p package-user-dir))
+              (package-load-all-descriptors))
+            (let ((unused (builder-package-unused ',selected)))
+              (list :status "ok"
+                    :unused_count (length unused)
+                    :unused_packages (vconcat (mapcar #'symbol-name unused)))))
+        (error (list :mcp-error t :error (error-message-string err))))
+     done)))
 
 (mcpkit-register-tool 'elisp_package_spinout 'builder
   :description "Scaffold a standalone package repository (.gitignore, starter <pkg>.el, starter test, CI workflow). Local file writes only: no git, no network. Existing files are never overwritten. dry_run defaults to true; pass dry_run=false to write."
@@ -543,17 +634,31 @@ JSON false arrives as `:json-false'."
                   :properties (:directory (:type "string" :description "Package directory")
                                :dry_run (:type "boolean" :description "Report the action without running it"))
                   :required ["directory"])
-  (require 'builder-docs)
-  (builder-docs-generate-api (builder-mcp--required-directory args)
-                             (builder-mcp--flag args :dry_run nil)))
+  :async t
+  (let ((dir (builder-mcp--required-directory args))
+        (dry-run (builder-mcp--flag args :dry_run nil)))
+    (builder-mcp--run-batch-async
+     `(condition-case err
+          (progn
+            (require 'builder-docs)
+            (builder-docs-generate-api ,dir ,dry-run))
+        (error (list :mcp-error t :error (error-message-string err))))
+     done)))
 
 (mcpkit-register-tool 'doc_validate 'builder
   :description "Validate Org links (files, line numbers, CUSTOM_IDs, headings, internal anchors) in a package's *.org and docs/*.org. Returns errors with file, line and message."
   :input-schema '(:type "object"
                   :properties (:directory (:type "string" :description "Package directory"))
                   :required ["directory"])
-  (require 'builder-docs)
-  (builder-docs-validate (builder-mcp--required-directory args)))
+  :async t
+  (let ((dir (builder-mcp--required-directory args)))
+    (builder-mcp--run-batch-async
+     `(condition-case err
+          (progn
+            (require 'builder-docs)
+            (builder-docs-validate ,dir))
+        (error (list :mcp-error t :error (error-message-string err))))
+     done)))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Lifecycle & Orchestration

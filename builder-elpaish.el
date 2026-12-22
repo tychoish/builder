@@ -28,18 +28,143 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'seq)
 (require 'subr-x)
 (require 'mcpkit)
 
+(defvar elpaish-ops-workflow)
+(defvar elpaish-github-repo-slug)
+(declare-function builder-emacs-conf--fast-batch-eval-async "builder-isolate-elisp")
 (declare-function elpaish-ops-status "elpaish-ops")
 (declare-function elpaish-ops-rebuild "elpaish-ops")
 (declare-function elpaish-ops-workflow-run "elpaish-ops")
 (declare-function elpaish-ops-recipe-snippet "elpaish-ops")
+(declare-function elpaish-ops--magit-dash-workflow-p "elpaish-ops")
+(declare-function magit-dash-gh-workflow-run "magit-dash-gh-actions")
 
 (defun builder-elpaish--require-ops ()
   "Load `elpaish-ops', signalling a clear error when ELPAish is missing."
   (unless (require 'elpaish-ops nil t)
     (user-error "ELPAish (elpaish-ops) is not installed")))
+
+(defun builder-elpaish--config-bindings ()
+  "Return `let' bindings for serializable ELPAish configuration variables."
+  (let (bindings)
+    (seq-do (lambda (sym)
+              (when (boundp sym)
+                (push (list sym (list 'quote (symbol-value sym))) bindings)))
+            '(elpaish-output-dir
+              elpaish-work-dir
+              elpaish-packages-files
+              elpaish-recipe-local-search-dirs
+              elpaish-sign-packages
+              elpaish-gpg-key
+              elpaish-gpg-passphrase
+              elpaish-release-mode
+              elpaish-run-preflight
+              elpaish-generate-info-manuals
+              elpaish-default-branch
+              elpaish-github-repo-slug
+              elpaish-streams
+              elpaish-stream-definitions
+              elpaish-bootstrap-packages
+              elpaish-parallel-jobs
+              elpaish-ops-github-owner
+              elpaish-ops-workflow))
+    (nreverse bindings)))
+
+(defun builder-elpaish--run-batch-async (form done)
+  "Evaluate FORM in an async batch subprocess and invoke DONE."
+  (require 'builder-isolate-elisp)
+  (let ((cancelled nil)
+        (proc nil))
+    (when (fboundp 'mcpkit-on-cancel)
+      (mcpkit-on-cancel
+       (lambda ()
+         (setq cancelled t)
+         (when (process-live-p proc)
+           (kill-process proc)))))
+    (unless cancelled
+      (setq proc
+            (builder-emacs-conf--fast-batch-eval-async
+             form
+             (lambda (result)
+               (unless cancelled
+                 (if (and (listp result)
+                          (eq (plist-get result :mcp-error) t))
+                     (funcall done (plist-get result :error) nil)
+                   (funcall done nil result)))))))))
+
+(defun builder-elpaish--gh-async (gh-args workflow repo ref done)
+  "Run the gh CLI asynchronously with GH-ARGS and invoke DONE.
+WORKFLOW, REPO, and REF populate the response plist."
+  (if (not (executable-find "gh"))
+      (funcall done nil
+               (list :status "error"
+                     :error "Neither magit-dash nor the gh CLI is available"))
+    (let* ((buf (generate-new-buffer " *elpaish-gh*"))
+           (finished nil)
+           (proc nil)
+           (timer nil)
+           (finish
+            (lambda (payload)
+              (unless finished
+                (setq finished t)
+                (when timer
+                  (cancel-timer timer)
+                  (setq timer nil))
+                (when (buffer-live-p buf)
+                  (kill-buffer buf))
+                (funcall done nil payload)))))
+      (when (fboundp 'mcpkit-on-cancel)
+        (mcpkit-on-cancel
+         (lambda ()
+           (unless finished
+             (setq finished t)
+             (when timer
+               (cancel-timer timer)
+               (setq timer nil))
+             (when (process-live-p proc)
+               (kill-process proc))
+             (when (buffer-live-p buf)
+               (kill-buffer buf))))))
+      (condition-case err
+          (progn
+            (setq proc
+                  (make-process
+                   :name "elpaish-gh"
+                   :buffer buf
+                   :noquery t
+                   :connection-type 'pipe
+                   :command (cons "gh" gh-args)
+                   :sentinel
+                   (lambda (p _event)
+                     (when (memq (process-status p) '(exit signal))
+                       (let ((exit (process-exit-status p))
+                             (output (if (buffer-live-p buf)
+                                         (with-current-buffer buf
+                                           (string-trim (buffer-string)))
+                                       "")))
+                         (funcall
+                          finish
+                          (if (zerop exit)
+                              (list :status "ok" :method "gh-cli"
+                                    :workflow workflow :repo repo :ref ref)
+                            (list :status "error" :method "gh-cli"
+                                  :exit_code exit :error output))))))))
+            (setq timer
+                  (run-with-timer
+                   30 nil
+                   (lambda ()
+                     (when (process-live-p proc)
+                       (kill-process proc))
+                     (funcall finish
+                              (list :status "error" :method "gh-cli"
+                                    :error "gh workflow run timed out after 30 seconds"))))))
+        (error
+         (funcall finish
+                  (list :status "error" :method "gh-cli"
+                        :error (error-message-string err))))))))
 
 (defun builder-elpaish--list (value)
   "Return JSON array VALUE (vector or list) as a list, or nil."
@@ -76,9 +201,18 @@
                                  :behind_only (:type "boolean"
                                                :description "Return only packages behind git HEAD"))
                     :required [])
+    :async t
     (builder-elpaish--require-ops)
-    (elpaish-ops-status :packages (builder-elpaish--list (plist-get args :packages))
-                        :behind-only (builder-elpaish--true args :behind_only)))
+    (let ((pkgs (builder-elpaish--list (plist-get args :packages)))
+          (behind-only (builder-elpaish--true args :behind_only))
+          (bindings (builder-elpaish--config-bindings)))
+      (builder-elpaish--run-batch-async
+       `(condition-case err
+            (let ,bindings
+              (require 'elpaish-ops)
+              (elpaish-ops-status :packages ',pkgs :behind-only ,behind-only))
+          (error (list :mcp-error t :error (error-message-string err))))
+       done)))
 
   (mcpkit-register-tool 'elpaish_rebuild 'elpaish
     :description "Rebuild ELPAish package archives locally (archive-contents, checksums, signatures). Rebuilds one package, only the packages behind git HEAD, or everything when neither package nor behind_only is given."
@@ -89,10 +223,21 @@
                                  :behind_only (:type "boolean"
                                                :description "Rebuild only packages that have commits ahead of the archive"))
                     :required [])
+    :async t
     (builder-elpaish--require-ops)
-    (elpaish-ops-rebuild :package (plist-get args :package)
-                         :stream (intern (or (plist-get args :stream) "snapshot"))
-                         :behind-only (builder-elpaish--true args :behind_only)))
+    (let ((pkg (plist-get args :package))
+          (stream (intern (or (plist-get args :stream) "snapshot")))
+          (behind-only (builder-elpaish--true args :behind_only))
+          (bindings (builder-elpaish--config-bindings)))
+      (builder-elpaish--run-batch-async
+       `(condition-case err
+            (let ,bindings
+              (require 'elpaish-ops)
+              (elpaish-ops-rebuild :package ,pkg
+                                   :stream ',stream
+                                   :behind-only ,behind-only))
+          (error (list :mcp-error t :error (error-message-string err))))
+       done)))
 
   (mcpkit-register-tool 'elpaish_workflow_dispatch 'elpaish
     :description "Dispatch a GitHub Actions workflow of the ELPAish repository (default pages.yml on elpaish-github-repo-slug), via magit-dash or the gh CLI."
@@ -101,10 +246,26 @@
                                  :repo (:type "string" :description "owner/repo slug (default the ELPAish repository)")
                                  :ref (:type "string" :description "Git ref (default main)"))
                     :required [])
+    :async t
     (builder-elpaish--require-ops)
-    (elpaish-ops-workflow-run (plist-get args :workflow)
-                              (plist-get args :repo)
-                              (plist-get args :ref)))
+    (let ((workflow (or (plist-get args :workflow)
+                        (and (boundp 'elpaish-ops-workflow) elpaish-ops-workflow)
+                        "pages.yml"))
+          (repo (or (plist-get args :repo)
+                    (and (boundp 'elpaish-github-repo-slug) elpaish-github-repo-slug)))
+          (ref (or (plist-get args :ref) "main")))
+      (unless repo
+        (user-error "Repository slug is required"))
+      (if (and (fboundp 'elpaish-ops--magit-dash-workflow-p)
+               (elpaish-ops--magit-dash-workflow-p))
+          (progn
+            (magit-dash-gh-workflow-run workflow repo ref nil nil)
+            (funcall done nil
+                     (list :status "ok" :method "magit-dash"
+                           :workflow workflow :repo repo :ref ref)))
+        (builder-elpaish--gh-async
+         (list "workflow" "run" workflow "--ref" ref "-R" repo)
+         workflow repo ref done))))
 
   (mcpkit-register-tool 'elpaish_recipe 'elpaish
     :description "Format the elpaish-register-package form that registers a package, for pasting into packages.el."

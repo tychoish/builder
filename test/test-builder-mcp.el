@@ -271,7 +271,44 @@
         (should (equal (plist-get failed :status) "failed"))
         (should (= (plist-get failed :exit_status) 2))))))
 
+;;;; Execution mode metadata
+
+(ert-deftest builder-mcp-test/execution-mode-metadata ()
+  "Builder MCP tools declare explicit :async or :blocking metadata."
+  (let ((tools (mcpkit-service-tools (mcpkit-get-service 'builder))))
+    (seq-do (lambda (name)
+              (let ((tool (map-elt tools name)))
+                (should tool)
+                (should (mcpkit-tool-blocking tool))
+                (should-not (mcpkit-tool-async tool))))
+            '("discover_tasks" "builder_load_file"))
+    (seq-do (lambda (name)
+              (let ((tool (map-elt tools name)))
+                (should tool)
+                (should (mcpkit-tool-async tool))
+                (should-not (mcpkit-tool-blocking tool))))
+            '("await_build" "builder_byte_compile" "builder_run_tests"
+              "elisp_preflight" "elisp_validate" "builder_package_build"
+              "builder_package_unused" "doc_generate_api" "doc_validate"))))
+
 ;;;; await_build
+
+(ert-deftest builder-mcp-test/await-build-yields-async ()
+  "`await_build' returns before the awaited process exits and calls back."
+  (builder-mcp-test--with-buffer buf " *builder-mcp-await-async*"
+    (let* ((tool (map-elt (mcpkit-service-tools (mcpkit-get-service 'builder))
+                          "await_build"))
+           result)
+      (start-process "builder-mcp-async" buf "sh" "-c" "sleep 0.08; exit 0")
+      (funcall (mcpkit-tool-handler tool)
+               (list :buffer_name (buffer-name buf) :timeout_seconds 5)
+               (lambda (err res) (setq result (or err res))))
+      (should-not result)
+      (let ((deadline (+ (float-time) 5)))
+        (while (and (not result) (< (float-time) deadline))
+          (accept-process-output nil 0.05)))
+      (should (equal (plist-get result :status) "finished"))
+      (should (= (plist-get result :exit_status) 0)))))
 
 (ert-deftest builder-mcp-test/await-build-missing-and-finished ()
   "`await_build' handles missing buffers and buffers without active processes."
@@ -375,33 +412,42 @@
 ;;;; builder_byte_compile & byte_compile alias
 
 (ert-deftest builder-mcp-test/byte-compile-wrapper-and-alias ()
-  "`builder_byte_compile' formats compile status/log and registers alias."
+  "`builder_byte_compile' formats compile status/log asynchronously and registers alias."
   (should (equal (cdr (assoc "byte_compile" mcpkit-tool-aliases))
                  "builder_byte_compile"))
   (let ((svcs (list (cons (mcpkit-get-service 'builder) 'namespace))))
     (should (equal (mcpkit-resolve-tool-name "byte_compile" svcs)
                    "builder__builder_byte_compile")))
-  (let ((had-log (get-buffer "*Compile-Log*")))
+  (let ((had-log (get-buffer "*Compile-Log*"))
+        (tool (map-elt (mcpkit-service-tools (mcpkit-get-service 'builder))
+                       "builder_byte_compile"))
+        pending)
     (unwind-protect
-        (progn
-          (with-current-buffer (get-buffer-create "*Compile-Log*")
-            (let ((inhibit-read-only t))
-              (erase-buffer)
-              (insert "stub compile log line\n")))
-          (cl-letf (((symbol-function 'builder-emacs-conf-byte-compile-and-delete-artifact)
-                     (lambda (file) (string-match-p "good\\.el\\'" file))))
-            (let ((ok (builder-mcp-call-tool
-                       'builder_byte_compile '(:file "/tmp/good.el")))
-                  (bad (builder-mcp-call-tool
-                        'builder_byte_compile '(:file "/tmp/bad.el"))))
-              (should (equal (plist-get ok :file) "/tmp/good.el"))
-              (should (equal (plist-get ok :status) "ok"))
-              (should (eq (plist-get ok :success) t))
-              (should (numberp (plist-get ok :duration_ms)))
-              (should (string-match-p "stub compile log line" (plist-get ok :log)))
-              (should (equal (plist-get bad :file) "/tmp/bad.el"))
-              (should (equal (plist-get bad :status) "error"))
-              (should (eq (plist-get bad :success) :json-false)))))
+        (cl-letf (((symbol-function 'builder-emacs-conf--fast-batch-eval-async)
+                   (lambda (form cb)
+                     (push (cons form cb) pending)
+                     nil)))
+          (let (ok bad)
+            (funcall (mcpkit-tool-handler tool)
+                     '(:file "/tmp/good.el")
+                     (lambda (err res) (setq ok (or err res))))
+            (funcall (mcpkit-tool-handler tool)
+                     '(:file "/tmp/bad.el")
+                     (lambda (err res) (setq bad (or err res))))
+            ;; Non-blocking: neither callback has fired yet.
+            (should-not ok)
+            (should-not bad)
+            (should (= (length pending) 2))
+            (funcall (cdr (nth 1 pending)) '(t . "stub compile log line\n"))
+            (funcall (cdr (nth 0 pending)) '(nil . "compile failed\n"))
+            (should (equal (plist-get ok :file) "/tmp/good.el"))
+            (should (equal (plist-get ok :status) "ok"))
+            (should (eq (plist-get ok :success) t))
+            (should (numberp (plist-get ok :duration_ms)))
+            (should (string-match-p "stub compile log line" (plist-get ok :log)))
+            (should (equal (plist-get bad :file) "/tmp/bad.el"))
+            (should (equal (plist-get bad :status) "error"))
+            (should (eq (plist-get bad :success) :json-false))))
       (unless had-log
         (builder-mcp-test--cleanup-buffer (get-buffer "*Compile-Log*"))))))
 
@@ -437,24 +483,47 @@
 ;;;; builder_package_unused
 
 (ert-deftest builder-mcp-test/package-unused-wrapper ()
-  "`builder_package_unused' passes `package-selected-packages' and formats result."
+  "`builder_package_unused' dispatches asynchronously with `package-selected-packages'."
   (let ((package-selected-packages '(alpha beta))
-        captured-selected)
-    (cl-letf (((symbol-function 'builder-package-unused)
-               (lambda (pkgs)
-                 (setq captured-selected pkgs)
-                 '(gamma delta))))
-      (let ((res (builder-mcp-call-tool 'builder_package_unused nil)))
-        (should (equal captured-selected '(alpha beta)))
-        (should (equal (plist-get res :status) "ok"))
-        (should (= (plist-get res :unused_count) 2))
-        (should (equal (plist-get res :unused_packages) ["gamma" "delta"]))))
-    (cl-letf (((symbol-function 'builder-package-unused)
-               (lambda (_pkgs) nil)))
-      (let ((res (builder-mcp-call-tool 'builder_package_unused nil)))
-        (should (equal (plist-get res :status) "ok"))
-        (should (= (plist-get res :unused_count) 0))
-        (should (equal (plist-get res :unused_packages) []))))))
+        (tool (map-elt (mcpkit-service-tools (mcpkit-get-service 'builder))
+                       "builder_package_unused"))
+        captured-form
+        captured-cb
+        result)
+    (cl-letf (((symbol-function 'builder-emacs-conf--fast-batch-eval-async)
+               (lambda (form cb)
+                 (setq captured-form form
+                       captured-cb cb)
+                 nil)))
+      (funcall (mcpkit-tool-handler tool) nil
+               (lambda (err res) (setq result (or err res))))
+      (should-not result)
+      (should (string-match-p "alpha beta" (prin1-to-string captured-form)))
+      (funcall captured-cb '(:status "ok" :unused_count 2 :unused_packages ["gamma" "delta"]))
+      (should (equal (plist-get result :status) "ok"))
+      (should (= (plist-get result :unused_count) 2))
+      (should (equal (plist-get result :unused_packages) ["gamma" "delta"])))))
+
+(ert-deftest builder-mcp-test/async-batch-tools-yield ()
+  "`builder_package_build', `doc_generate_api', and `doc_validate' yield asynchronously."
+  (let ((tools (mcpkit-service-tools (mcpkit-get-service 'builder))))
+    (seq-do (lambda (spec)
+              (let ((tool (map-elt tools (car spec)))
+                    captured-cb
+                    result)
+                (cl-letf (((symbol-function 'builder-emacs-conf--fast-batch-eval-async)
+                           (lambda (_form cb)
+                             (setq captured-cb cb)
+                             nil)))
+                  (funcall (mcpkit-tool-handler tool) (cdr spec)
+                           (lambda (err res) (setq result (or err res))))
+                  (should-not result)
+                  (should (functionp captured-cb))
+                  (funcall captured-cb '(:status "ok"))
+                  (should (equal (plist-get result :status) "ok")))))
+            '(("builder_package_build" :directory "/tmp/pkg" :action "clean")
+              ("doc_generate_api" :directory "/tmp/pkg" :dry_run t)
+              ("doc_validate" :directory "/tmp/pkg")))))
 
 (ert-deftest builder-mcp-test/package-unused-isolated-dir ()
   "`builder_package_unused' audits an isolated temporary `package-user-dir'."
