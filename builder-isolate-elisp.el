@@ -450,6 +450,7 @@ when non-nil.  Returns :status, :total, :passed, :failed, :skipped and
          (load-path (append (seq-filter #'file-directory-p
                                         (list root
                                               (f-join root "lisp")
+                                              (f-join root "pkg")
                                               test-dir))
                             base-load-path))
          (tests (condition-case err

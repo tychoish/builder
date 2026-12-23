@@ -669,7 +669,7 @@ Returns a list of error strings."
         (seq-do (lambda (file)
                   (with-temp-buffer
                     (insert-file-contents file)
-                    (when (re-search-forward "\\(ELISP_CI_ELPAISH\\|elpaish[[:space:]]*:[[:space:]]*true\\|include-elpaish[[:space:]]*:[[:space:]]*true\\|elpaish/snapshot\\)" nil t)
+                    (when (re-search-forward "\\(ELISP_CI_ELPAISH\\|elpaish[[:space:]]*:[[:space:]]*[\"']?true[\"']?\\|include-elpaish[[:space:]]*:[[:space:]]*[\"']?true[\"']?\\|elpaish/snapshot\\)" nil t)
                       (setq configured t))))
                 yaml-files)
         (unless configured
@@ -1176,10 +1176,10 @@ are not included.  The tarball lands in <root>/build/packages/."
       (when noninteractive (kill-emacs 0)))))
 
 ;;;###autoload
-(defun builder-elisp-package-clean ()
-  "Remove build artifacts (build/, .cache/, *.elc) for the elisp package at point."
+(defun builder-elisp-package-clean (&optional directory)
+  "Remove build artifacts for the package in DIRECTORY or at point."
   (interactive)
-  (let ((root (file-name-as-directory (builder--project-root))))
+  (let ((root (file-name-as-directory (or directory (builder--project-root)))))
     (seq-do (lambda (it)
               (when (file-directory-p it)
                 (delete-directory it t)

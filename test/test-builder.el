@@ -1653,6 +1653,11 @@ or a resolved-but-unsuccessful result alike."
               (should (= (length errs) 1))
               (should (string-match-p "ELPAish" (car errs)))))
           (with-temp-file wf-file
+            (insert "jobs:\n  test:\n    with:\n      elpaish: \"true\"\n"))
+          (cl-letf (((symbol-function 'builder-elisp-package--read-deps)
+                     (lambda (_) '(hitl seq))))
+            (should (null (builder-elisp-check-ci-workflows temp-dir))))
+          (with-temp-file wf-file
             (insert "name: CI\njobs:\n  test:\n    env:\n      ELISP_CI_ELPAISH: \"true\"\n"))
           (cl-letf (((symbol-function 'builder-elisp-package--read-deps)
                      (lambda (_) '(hitl seq))))

@@ -547,7 +547,7 @@ Handles both `:json-false' and JSON `false' decoded as `nil'."
                 (noninteractive nil)
                 artifact)
             (when (member ,action '("clean" "rebuild"))
-              (builder-elisp-package-clean))
+              (builder-elisp-package-clean default-directory))
             (when (member ,action '("build" "rebuild"))
               (builder-elisp-package-build)
               (setq artifact
