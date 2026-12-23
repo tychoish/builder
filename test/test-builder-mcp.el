@@ -451,6 +451,34 @@
       (unless had-log
         (builder-mcp-test--cleanup-buffer (get-buffer "*Compile-Log*"))))))
 
+(ert-deftest builder-mcp-test/byte-compile-transport-error ()
+  (let ((tool (map-elt (mcpkit-service-tools (mcpkit-get-service 'builder))
+                       "builder_byte_compile"))
+        callback calls)
+    (cl-letf (((symbol-function 'builder-emacs-conf--fast-batch-eval-async)
+               (lambda (_form cb) (setq callback cb) nil)))
+      (dolist (message '("Spawn failed" "No result"))
+        (setq calls nil)
+        (funcall (mcpkit-tool-handler tool)
+                 '(:file "/tmp/test.el")
+                 (lambda (err res) (push (cons err res) calls)))
+        (funcall callback (list :status "error" :error message))
+        (should (= (length calls) 1))
+        (should-not (caar calls))
+        (should (equal (plist-get (cdar calls) :status) "error"))
+        (should (equal (plist-get (cdar calls) :log) message))))))
+
+(ert-deftest builder-mcp-test/batch-transform-error ()
+  (let (callback calls)
+    (cl-letf (((symbol-function 'builder-emacs-conf--fast-batch-eval-async)
+               (lambda (_form cb) (setq callback cb) nil)))
+      (builder-mcp--run-batch-async
+       '(ignore)
+       (lambda (err res) (push (cons err res) calls))
+       (lambda (_result) (error "Transform failed")))
+      (funcall callback '(t . "log"))
+      (should (equal calls '(("Transform failed")))))))
+
 (ert-deftest builder-mcp-test/byte-compile-isolated-file ()
   "`builder_byte_compile' compiles a clean file, fails a broken one, deletes .elc."
   (builder-mcp-test--with-dir tmp

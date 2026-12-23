@@ -63,13 +63,16 @@ Registers a task cancellation hook via `builder-mcp--on-cancel'."
              form
              (lambda (result)
                (unless cancelled
-                 (if (and (listp result)
-                          (eq (plist-get result :mcp-error) t))
-                     (funcall done (plist-get result :error) nil)
-                   (funcall done nil
-                            (if transform
-                                (funcall transform result)
-                              result))))))))))
+                 (let (failure value)
+                   (condition-case err
+                       (cond
+                        ((and (listp result)
+                              (eq (plist-get result :mcp-error) t))
+                         (setq failure (plist-get result :error)))
+                        (transform (setq value (funcall transform result)))
+                        (t (setq value result)))
+                     (error (setq failure (error-message-string err))))
+                   (funcall done failure value)))))))))
 
 (defgroup builder-mcp nil
   "Model Context Protocol service for builder."
@@ -297,11 +300,10 @@ Registers a task cancellation hook via `builder-mcp--on-cancel'."
      done
      (lambda (result)
        (let* ((duration (* 1000.0 (- (float-time) start-time)))
-              (ok (and (consp result) (car result)))
-              (log (cond ((consp result) (or (cdr result) ""))
-                         ((and (listp result) (plist-get result :error))
-                          (plist-get result :error))
-                         (t ""))))
+              (transport-error (and (eq (car-safe result) :status)
+                                    (plist-get result :error)))
+              (ok (eq (car-safe result) t))
+              (log (or transport-error (cdr-safe result) "")))
          (builder-emacs-conf--report-log "*Compile-Log*" log)
          (list :file file
                :status (if ok "ok" "error")
