@@ -68,21 +68,21 @@
   (should-error (builder-elpaish-test--call 'elpaish_recipe nil)))
 
 (ert-deftest builder-elpaish-test-upgrade-redirects-to-arch ()
-  "`elpaish_upgrade' redirects via `mcpkit-tool-aliases' to `arch__arch_elpa_upgrade'."
+  "`elpaish_upgrade' redirects via `mcpkit-tool-aliases' to `arch__arch_elp_upgrade'."
   (skip-unless builder-elpaish-service)
   (should (equal (cdr (assoc "elpaish_upgrade" mcpkit-tool-aliases))
-                 "arch__arch_elpa_upgrade"))
+                 "arch__arch_elp_upgrade"))
   (let* ((arch-svc (mcpkit-define-service 'arch :description "Mock arch"))
          (svcs (list (cons builder-elpaish-service 'namespace)
                      (cons arch-svc 'namespace))))
-    (mcpkit-register-tool 'arch_elpa_upgrade arch-svc
+    (mcpkit-register-tool 'arch_elp_upgrade arch-svc
       :description "Upgrade"
       (ignore args)
       (list :status "ok"))
     (should (equal (mcpkit-resolve-tool-name "elpaish_upgrade" svcs)
-                   "arch__arch_elpa_upgrade"))
+                   "arch__arch_elp_upgrade"))
     (should (equal (mcpkit-resolve-tool-name "elpaish__elpaish_upgrade" svcs)
-                   "arch__arch_elpa_upgrade"))))
+                   "arch__arch_elp_upgrade"))))
 
 (ert-deftest builder-elpaish-test-missing-elpaish-is-a-clear-error ()
   "Tool handlers explain that ELPAish is missing instead of failing obscurely."

@@ -17,7 +17,7 @@
 ;; - `elpaish_recipe': format an `elpaish-register-package' form.
 ;;
 ;; Legacy calls to `elpaish_upgrade' are redirected via `mcpkit-tool-aliases'
-;; to `arch__arch_elpa_upgrade' (hosted by `arch-mcp').
+;; to `arch__arch_elp_upgrade' (hosted by `arch-mcp').
 ;;
 ;; ELPAish is an optional dependency: nothing here loads it until a tool is
 ;; called, and the tools register only when `elpaish-ops' is installed.
@@ -191,7 +191,7 @@ WORKFLOW, REPO, and REF populate the response plist."
               :description "ELPAish status, rebuild and recipe tools")))
 
   (when (fboundp 'mcpkit-register-tool-alias)
-    (mcpkit-register-tool-alias "elpaish_upgrade" "arch__arch_elpa_upgrade"))
+    (mcpkit-register-tool-alias "elpaish_upgrade" "arch__arch_elp_upgrade"))
 
   (mcpkit-register-tool 'elpaish_status 'elpaish
     :description "Report, per registered ELPAish recipe, how many commits its git HEAD is ahead of the last build (delta, behind). Local only: never clones or fetches, so a recipe without a checkout is reported as uncloned. Use behind_only to list just the packages needing a rebuild."

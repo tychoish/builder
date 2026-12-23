@@ -10,8 +10,8 @@
 (require 'map)
 (require 'builder-elisp-release)
 
-(defvar arch-elpa--active-plan)
-(defvar arch-elpa-packages-list)
+(defvar arch-elp--active-plan)
+(defvar arch-elp-packages-list)
 (defvar elpaish-github-repo-slug)
 
 (defmacro builder-release-test--with-run (&rest body)
@@ -19,8 +19,8 @@
   (declare (indent 0) (debug t))
   `(let* ((agent-shell-workflow-multi-package--runs
            (make-hash-table :test #'equal))
-          (arch-elpa--active-plan nil)
-          (arch-elpa-packages-list '(alpha))
+          (arch-elp--active-plan nil)
+          (arch-elp-packages-list '(alpha))
           (run (list :id "release" :state 'waiting-ci :repos '("/tmp/alpha/")))
           (prompt nil)
           (tick nil)
@@ -34,7 +34,7 @@
                   (builder-elisp-release--continue context done 'stable)))
      (cl-letf (((symbol-function 'agent-shell-workflow-multi-package--prompt-user)
                 (lambda (&rest args) (setq prompt (plist-get args :callback))))
-               ((symbol-function 'arch-elpa-upgrade-packages)
+               ((symbol-function 'arch-elp-upgrade-packages)
                 (lambda (&rest args) (push args upgrade)))
                ((symbol-function 'elpaish-ops-rebuild)
                 (lambda (&rest args) (setq rebuild args) '(:status "ok")))
@@ -98,7 +98,7 @@
 
 (ert-deftest builder-release-test-active-plan ()
   (builder-release-test--with-run
-    (let ((arch-elpa--active-plan 'existing)
+    (let ((arch-elp--active-plan 'existing)
           added)
       (cl-letf (((symbol-function 'hitl-plan-add-op)
                  (lambda (&rest args) (setq added args)))
@@ -121,7 +121,7 @@
                    (if (eq scenario 'dispatch-error)
                        '(:status "error")
                      '(:status "ok"))))
-                ((symbol-function 'arch-elpa-upgrade-packages)
+                ((symbol-function 'arch-elp-upgrade-packages)
                  (lambda (&rest _args) (error "Upgrade failed"))))
         (let ((elpaish-github-repo-slug nil))
           (funcall prompt

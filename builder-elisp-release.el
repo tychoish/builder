@@ -13,13 +13,13 @@
 
 (declare-function elpaish-ops-rebuild "elpaish-ops" (&key package stream behind-only))
 (declare-function elpaish-ops-workflow-run "elpaish-ops" (&optional workflow repo ref))
-(declare-function arch-elpa-upgrade-packages "arch-elpa-bootstrap" (&rest args))
+(declare-function arch-elp-upgrade-packages "arch-elp-bootstrap" (&rest args))
 (declare-function hitl-plan-add-op "hitl-plan" (plan op targets))
 (declare-function hitl-plan-review "hitl-plan-ui" (plan &optional select))
 (declare-function hitl-plan-ui-refresh-plan "hitl-plan-ui" (plan))
 (defvar elpaish-github-repo-slug)
-(defvar arch-elpa--active-plan)
-(defvar arch-elpa-packages-list)
+(defvar arch-elp--active-plan)
+(defvar arch-elp-packages-list)
 
 (defun builder-elisp-release--guard (run callback)
   "Call CALLBACK while RUN's continuation is active, reporting failures."
@@ -35,8 +35,8 @@
   (let ((candidates
          (seq-map #'agent-shell-workflow-multi-package--package-name
                   (plist-get run :repos))))
-    (if (boundp 'arch-elpa-packages-list)
-        (seq-filter (lambda (package) (memq package arch-elpa-packages-list))
+    (if (boundp 'arch-elp-packages-list)
+        (seq-filter (lambda (package) (memq package arch-elp-packages-list))
                     candidates)
       candidates)))
 
@@ -45,19 +45,19 @@
   (let ((packages (builder-elisp-release--upgrade-targets run)))
     (agent-shell-workflow-multi-package--set-state run 'upgrading-packages)
     (cond
-     ((and (boundp 'arch-elpa--active-plan) arch-elpa--active-plan
+     ((and (boundp 'arch-elp--active-plan) arch-elp--active-plan
            (fboundp 'hitl-plan-add-op) packages)
       (hitl-plan-add-op
-       arch-elpa--active-plan 'upgrade
+       arch-elp--active-plan 'upgrade
        (seq-map (lambda (package) (list :pkg package :force nil)) packages))
       (when (fboundp 'hitl-plan-ui-refresh-plan)
-        (hitl-plan-ui-refresh-plan arch-elpa--active-plan))
+        (hitl-plan-ui-refresh-plan arch-elp--active-plan))
       (when (fboundp 'hitl-plan-review)
-        (hitl-plan-review arch-elpa--active-plan nil)))
-     ((fboundp 'arch-elpa-upgrade-packages)
-      (apply #'arch-elpa-upgrade-packages
+        (hitl-plan-review arch-elp--active-plan nil)))
+     ((fboundp 'arch-elp-upgrade-packages)
+      (apply #'arch-elp-upgrade-packages
              (append packages (list :refresh (and refresh t) :async t))))
-     (t (error "arch-elpa-upgrade-packages is not available")))
+     (t (error "arch-elp-upgrade-packages is not available")))
     (funcall (plist-get run :release-done))))
 
 (defun builder-elisp-release--wait (run repo)
@@ -127,11 +127,11 @@
   (agent-shell-workflow-multi-package--prompt-user
    :id (format "mp-post-ci-%s" (plist-get run :id))
    :prompt "Choose the ELPA release step:"
-   :options '("Rebuild ELPAish locally & wait, then arch-elpa-upgrade-packages"
-              "Dispatch ELPAish GitHub workflow & wait, then arch-elpa-upgrade-packages"
-              "Run arch-elpa-upgrade-packages directly"
+   :options '("Rebuild ELPAish locally & wait, then arch-elp-upgrade-packages"
+              "Dispatch ELPAish GitHub workflow & wait, then arch-elp-upgrade-packages"
+              "Run arch-elp-upgrade-packages directly"
               "Complete without upgrading")
-   :default-value "Rebuild ELPAish locally & wait, then arch-elpa-upgrade-packages"
+   :default-value "Rebuild ELPAish locally & wait, then arch-elp-upgrade-packages"
    :callback (lambda (choice)
                (builder-elisp-release--guard
                 run (lambda () (builder-elisp-release--choose run choice))))))
@@ -142,7 +142,7 @@
   "Run repository orchestration followed by optional ELPA release steps.
 TAG, GROUP, REPOS, COMMIT-MODE, POLL-INTERVAL and MAX-CI-ROUNDS are passed
 to ASW.  ELPAISH-STREAM defaults to `snapshot'.  Rebuilds use `elpaish-ops'
-and upgrades use `arch-elpa-upgrade-packages' when available.
+and upgrades use `arch-elp-upgrade-packages' when available.
 Completion means the arch plan was started or extended, not installed."
   (agent-shell-workflow-multi-repo-run
    :tag tag :group group :repos repos :commit-mode commit-mode
