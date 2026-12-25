@@ -673,7 +673,9 @@ Handles both `:json-false' and JSON `false' decoded as `nil'."
   (mcpkit-start-service 'builder :on-collision 'namespace))
 
 (defun builder-mcp-call-tool (tool-name &optional args)
-  "Call MCP tool TOOL-NAME on service \\='builder with ARGS."
+  "Call MCP tool TOOL-NAME on service \\='builder with plist ARGS."
+  (when (and args (not (plistp args)))
+    (error "builder-mcp-call-tool expects a plist or nil for ARGS, got %S" args))
   (let* ((service (mcpkit-get-service 'builder))
          (tool-str (if (symbolp tool-name) (symbol-name tool-name) tool-name))
          (tool (map-elt (mcpkit-service-tools service) tool-str))

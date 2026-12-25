@@ -51,6 +51,10 @@
   "Calling an unregistered MCP tool via `builder-mcp-call-tool' signals."
   (should-error (builder-mcp-call-tool 'nonexistent-builder-mcp-tool nil)))
 
+(ert-deftest builder-mcp-test/call-tool-rejects-non-plist-args ()
+  "Passing an alist instead of a plist to `builder-mcp-call-tool' signals."
+  (should-error (builder-mcp-call-tool 'discover_tasks '((directory . "/tmp/")))))
+
 ;;;; discover_tasks
 
 (ert-deftest builder-mcp-test/discover-tasks-format-and-sorting ()
