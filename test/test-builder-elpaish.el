@@ -176,5 +176,32 @@
         (should (string-match-p "Neither magit-dash nor the gh CLI"
                                 (plist-get res :error)))))))
 
+(ert-deftest builder-elpaish-test-characterize-batch-envelopes ()
+  "Characterize real child PID and :mcp-error envelope handling in elpaish."
+  (skip-unless builder-elpaish-service)
+  (let (res done-p)
+    (builder-elpaish--batch
+     '(list (emacs-pid) "ok")
+     (lambda (err val) (setq res (cons err val) done-p t)))
+    (let ((deadline (+ (float-time) 10)))
+      (while (and (not done-p) (< (float-time) deadline))
+        (accept-process-output nil 0.02)))
+    (should done-p)
+    (should-not (car res))
+    (should (/= (car (cdr res)) (emacs-pid)))
+    (should (equal (cadr (cdr res)) "ok")))
+  (let (res done-p)
+    (builder-elpaish--batch
+     '(condition-case err
+          (error "elpaish boom")
+        (error (list :mcp-error t :error (error-message-string err))))
+     (lambda (err val) (setq res (cons err val) done-p t)))
+    (let ((deadline (+ (float-time) 10)))
+      (while (and (not done-p) (< (float-time) deadline))
+        (accept-process-output nil 0.02)))
+    (should done-p)
+    (should (equal (car res) "elpaish boom"))
+    (should-not (cdr res))))
+
 (provide 'test-builder-elpaish)
 ;;; test-builder-elpaish.el ends here

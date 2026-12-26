@@ -34,7 +34,8 @@
 
 (defvar elpaish-ops-workflow)
 (defvar elpaish-github-repo-slug)
-(declare-function builder-emacs-conf--fast-batch-eval-async "builder-isolate-elisp")
+(declare-function builder-mcp--run-batch-async "builder-mcp"
+                  (form done &optional transform))
 (declare-function elpaish-ops-status "elpaish-ops")
 (declare-function elpaish-ops-rebuild "elpaish-ops")
 (declare-function elpaish-ops-workflow-run "elpaish-ops")
@@ -73,27 +74,11 @@
               elpaish-ops-workflow))
     (nreverse bindings)))
 
-(defun builder-elpaish--run-batch-async (form done)
-  "Evaluate FORM in an async batch subprocess and invoke DONE."
-  (require 'builder-isolate-elisp)
-  (let ((cancelled nil)
-        (proc nil))
-    (when (fboundp 'mcpkit-on-cancel)
-      (mcpkit-on-cancel
-       (lambda ()
-         (setq cancelled t)
-         (when (process-live-p proc)
-           (kill-process proc)))))
-    (unless cancelled
-      (setq proc
-            (builder-emacs-conf--fast-batch-eval-async
-             form
-             (lambda (result)
-               (unless cancelled
-                 (if (and (listp result)
-                          (eq (plist-get result :mcp-error) t))
-                     (funcall done (plist-get result :error) nil)
-                   (funcall done nil result)))))))))
+(defun builder-elpaish--batch (form done)
+  "Run FORM in a batch worker through `builder-mcp--run-batch-async'.
+DONE receives (FAILURE VALUE)."
+  (require 'builder-mcp)
+  (builder-mcp--run-batch-async form done))
 
 (defun builder-elpaish--gh-async (gh-args workflow repo ref done)
   "Run the gh CLI asynchronously with GH-ARGS and invoke DONE.
@@ -206,7 +191,7 @@ WORKFLOW, REPO, and REF populate the response plist."
     (let ((pkgs (builder-elpaish--list (plist-get args :packages)))
           (behind-only (builder-elpaish--true args :behind_only))
           (bindings (builder-elpaish--config-bindings)))
-      (builder-elpaish--run-batch-async
+      (builder-elpaish--batch
        `(condition-case err
             (let ,bindings
               (require 'elpaish-ops)
@@ -229,7 +214,7 @@ WORKFLOW, REPO, and REF populate the response plist."
           (stream (intern (or (plist-get args :stream) "snapshot")))
           (behind-only (builder-elpaish--true args :behind_only))
           (bindings (builder-elpaish--config-bindings)))
-      (builder-elpaish--run-batch-async
+      (builder-elpaish--batch
        `(condition-case err
             (let ,bindings
               (require 'elpaish-ops)

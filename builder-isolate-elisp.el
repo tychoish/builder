@@ -24,6 +24,7 @@
 (require 'loadhist)
 (require 'builder-core)
 (require 'builder-elisp)
+(require 'sprite-worker)
 
 (declare-function alert "alert" (message &rest args))
 (declare-function async-start-process "async" (name program finish-func &rest program-args))
@@ -334,24 +335,29 @@ result -- e.g. FORM signaled outside its own `condition-case', as the
 
 ;;;; Fast subprocess transport -- no `package-initialize'
 
+(defun builder-emacs-conf--fast-batch-load-path ()
+  "Return the `load-path' used by fast batch children.
+The builder library directory comes first and installed copies of
+builder under an elpa directory are dropped."
+  (let ((builder-dir (builder-emacs-conf--builder-library-dir)))
+    (if builder-dir
+        (cons builder-dir
+              (seq-remove (lambda (dir)
+                            (and (stringp dir)
+                                 (string-match-p "/elpa/builder-[0-9]" dir)))
+                          load-path))
+      load-path)))
+
 (defun builder-emacs-conf--fast-batch-args (result-file form)
   "Return CLI arguments for a fast `emacs -Q --batch' subprocess.
 FORM is evaluated with `builder-isolate-elisp' loaded and its `prin1'
 value is written to RESULT-FILE."
-  (let* ((builder-dir (builder-emacs-conf--builder-library-dir))
-         (child-load-path
-          (if builder-dir
-              (cons builder-dir
-                    (seq-remove (lambda (dir)
-                                  (and (stringp dir)
-                                       (string-match-p "/elpa/builder-[0-9]" dir)))
-                                load-path))
-            load-path)))
-    (list "--batch" "-Q"
-          "--eval" (format "(setq load-path '%S)" child-load-path)
-          "--eval" "(require 'builder-isolate-elisp)"
-          "--eval" (format "(with-temp-file %S (prin1 %S (current-buffer)))"
-                           result-file form))))
+  (list "--batch" "-Q"
+        "--eval" (format "(setq load-path '%S)"
+                         (builder-emacs-conf--fast-batch-load-path))
+        "--eval" "(require 'builder-isolate-elisp)"
+        "--eval" (format "(with-temp-file %S (prin1 %S (current-buffer)))"
+                         result-file form)))
 
 (defun builder-emacs-conf--fast-batch-read-result (result-file buffer)
   "Read the fast batch result from RESULT-FILE or error output in BUFFER."
@@ -366,35 +372,47 @@ value is written to RESULT-FILE."
                          (string-trim (buffer-string))))))
     (error (list :status "error" :error (error-message-string read-error)))))
 
+(defun builder-emacs-conf--fast-batch-failure (outcome)
+  "Return a legacy error plist for the failed worker OUTCOME."
+  (let ((text (string-trim
+               (or (seq-find (lambda (s)
+                               (and (stringp s)
+                                    (not (string-empty-p (string-trim s)))))
+                             (list (map-elt outcome :stderr)
+                                   (map-elt outcome :stdout)))
+                   ""))))
+    (list :status "error"
+          :error (if (and (eq (map-elt outcome :kind) 'process-exit)
+                          (not (string-empty-p text)))
+                     text
+                   (format "%s" (or (map-elt outcome :error)
+                                    (map-elt outcome :kind)
+                                    "worker failed"))))))
+
 (defun builder-emacs-conf--fast-batch-eval-async (form callback)
   "Evaluate FORM in a fresh batch process, passing its result to CALLBACK.
-Return the child process object, or nil if spawning failed."
-  (let ((result-file (make-temp-file "builder-fast-result-"))
-        (buffer (generate-new-buffer " *builder-fast-batch*"))
-        (finished nil))
-    (condition-case err
-        (make-process
-         :name "builder-fast-batch" :buffer buffer :noquery t
-         :connection-type 'pipe
-         :command (cons (builder-emacs-conf--emacs-program)
-                        (builder-emacs-conf--fast-batch-args result-file form))
-         :sentinel
-         (lambda (process _event)
-           (when (and (not finished)
-                      (memq (process-status process) '(exit signal)))
-             (setq finished t)
-             (let ((result
-                    (unwind-protect
-                        (builder-emacs-conf--fast-batch-read-result
-                         result-file buffer)
-                      (when (buffer-live-p buffer) (kill-buffer buffer))
-                      (when (file-exists-p result-file) (delete-file result-file)))))
-               (funcall callback result)))))
-      (error
-       (when (buffer-live-p buffer) (kill-buffer buffer))
-       (when (file-exists-p result-file) (delete-file result-file))
-       (funcall callback (list :status "error" :error (error-message-string err)))
-       nil))))
+Return the `sprite-worker-job'.  Failures reach CALLBACK as
+\(:status \"error\" :error MESSAGE).  Errors are not caught in the
+child, because ERT on Emacs 29 relies on the debugger."
+  (let ((sprite-worker-emacs-program (builder-emacs-conf--emacs-program)))
+    (sprite-worker-run-async
+     form
+     (lambda (outcome)
+       (funcall callback
+                (if (eq (map-elt outcome :status) 'ok)
+                    (map-elt outcome :value)
+                  (builder-emacs-conf--fast-batch-failure outcome))))
+     :name "builder-fast-batch"
+     :load-path (builder-emacs-conf--fast-batch-load-path)
+     :replace-load-path t
+     :require '(builder-isolate-elisp)
+     :catch-errors nil)))
+
+(defun builder-isolate-elisp--cancel-handle (handle)
+  "Cancel HANDLE, a `sprite-worker-job' or a process."
+  (cond
+   ((sprite-worker-job-p handle) (sprite-worker-cancel handle))
+   ((process-live-p handle) (delete-process handle))))
 
 (defun builder-emacs-conf--fast-batch-eval (form)
   "Evaluate FORM in a minimal `emacs -Q --batch' subprocess; return its value.
@@ -510,7 +528,7 @@ when non-nil.  Returns :status, :total, :passed, :failed, :skipped and
   "Run the elisp package at ROOT's ERT tests asynchronously.
 Calls CALLBACK with the same report plist as
 `builder-emacs-conf-package-test-report' without blocking the event loop.
-Return the child process object, or nil if spawning failed."
+Return the `sprite-worker-job' handle."
   (let ((root (file-name-as-directory
                (expand-file-name (or root (builder--project-root)))))
         (start (float-time)))

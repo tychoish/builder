@@ -28,6 +28,7 @@
 (require 'seq)
 (require 'subr-x)
 (require 'cl-lib)
+(require 'url)
 (require 'mcpkit)
 (require 'builder-core)
 (require 'builder-isolate-elisp)
@@ -40,6 +41,13 @@
 (declare-function builder-docs-validate "builder-docs")
 (declare-function builder-docs-generate-api "builder-docs")
 (declare-function mcpkit-on-cancel "mcpkit-tasks" (fn))
+(declare-function mcpkit-proxy--route-port "mcpkit-proxy" (target-id))
+(declare-function mcpkit-proxy-list-routes "mcpkit-proxy" ())
+
+(defcustom builder-mcp-proxy-timeout 120
+  "Timeout in seconds for proxied `elisp_validate' HTTP requests."
+  :type 'number
+  :group 'builder-mcp)
 
 (defun builder-mcp--on-cancel (fn)
   "Register FN with `mcpkit-on-cancel' when task cancellation is available."
@@ -48,17 +56,18 @@
 
 (defun builder-mcp--run-batch-async (form done &optional transform)
   "Evaluate FORM in a fast async batch subprocess and invoke DONE.
-When TRANSFORM is non-nil, apply it to the raw result before calling DONE.
-Registers a task cancellation hook via `builder-mcp--on-cancel'."
+When TRANSFORM is non-nil, apply it to the raw result before calling DONE
+with (FAILURE VALUE).  DONE is called at most once, outside any error
+handler.  Task cancellation cancels the child and suppresses DONE."
   (let ((cancelled nil)
-        (proc nil))
+        (handle nil))
     (builder-mcp--on-cancel
      (lambda ()
        (setq cancelled t)
-       (when (process-live-p proc)
-         (kill-process proc))))
+       (when handle
+         (builder-isolate-elisp--cancel-handle handle))))
     (unless cancelled
-      (setq proc
+      (setq handle
             (builder-emacs-conf--fast-batch-eval-async
              form
              (lambda (result)
@@ -72,7 +81,23 @@ Registers a task cancellation hook via `builder-mcp--on-cancel'."
                         (transform (setq value (funcall transform result)))
                         (t (setq value result)))
                      (error (setq failure (error-message-string err))))
-                   (funcall done failure value)))))))))
+                   (funcall done failure value)))))))
+    handle))
+
+(defun builder-mcp--compile-result (result file start-time)
+  "Build the `builder_byte_compile' payload for RESULT of compiling FILE.
+RESULT is either a transport error plist (:status \"error\" :error MSG)
+or a (SUCCESS . LOG) cons.  START-TIME is the `float-time' at start."
+  (let* ((transport-error (and (eq (car-safe result) :status)
+                               (plist-get result :error)))
+         (ok (eq (car-safe result) t))
+         (log (or transport-error (cdr-safe result) "")))
+    (builder-emacs-conf--report-log "*Compile-Log*" log)
+    (list :file file
+          :status (if ok "ok" "error")
+          :success (if ok t :json-false)
+          :duration_ms (* 1000.0 (- (float-time) start-time))
+          :log log)))
 
 (defgroup builder-mcp nil
   "Model Context Protocol service for builder."
@@ -299,17 +324,7 @@ Registers a task cancellation hook via `builder-mcp--on-cancel'."
      `(builder-emacs-conf--do-byte-compile-check ,expanded)
      done
      (lambda (result)
-       (let* ((duration (* 1000.0 (- (float-time) start-time)))
-              (transport-error (and (eq (car-safe result) :status)
-                                    (plist-get result :error)))
-              (ok (eq (car-safe result) t))
-              (log (or transport-error (cdr-safe result) "")))
-         (builder-emacs-conf--report-log "*Compile-Log*" log)
-         (list :file file
-               :status (if ok "ok" "error")
-               :success (if ok t :json-false)
-               :duration_ms duration
-               :log log))))))
+       (builder-mcp--compile-result result file start-time)))))
 
 (when (fboundp (quote mcpkit-register-tool-alias))
   (mcpkit-register-tool-alias "byte_compile" "builder_byte_compile"))
@@ -376,8 +391,8 @@ Registers a task cancellation hook via `builder-mcp--on-cancel'."
     (builder-mcp--on-cancel
      (lambda ()
        (setq cancelled t)
-       (when (process-live-p proc)
-         (kill-process proc))))
+       (when proc
+         (builder-isolate-elisp--cancel-handle proc))))
     (unless cancelled
       (setq proc
             (builder-emacs-conf-package-test-report-async
@@ -445,8 +460,238 @@ Handles both `:json-false' and JSON `false' decoded as `nil'."
       (user-error "Directory is required"))
     dir))
 
+(defun builder-mcp--resolve-min-severity (args summary)
+  "Return validated `min_severity' from ARGS, defaulting from SUMMARY."
+  (let ((raw (plist-get args :min_severity)))
+    (cond
+     ((and (stringp raw) (not (string-empty-p raw))) raw)
+     (summary "warning")
+     (t "info"))))
+
+(defun builder-mcp--check-options (args default-summary)
+  "Parse and validate compact output options from ARGS.
+DEFAULT-SUMMARY sets the default for `:summary' when omitted."
+  (let* ((summary (builder-mcp--flag args :summary default-summary))
+         (min-sev (builder-mcp--resolve-min-severity args summary))
+         (max-samples (plist-get args :max_samples))
+         (max-findings (plist-get args :max_findings)))
+    (unless (member min-sev '("error" "warning" "info"))
+      (user-error "Invalid min_severity %S (expected error, warning, or info)"
+                  min-sev))
+    (unless (or (null max-samples) (and (integerp max-samples) (>= max-samples 0)))
+      (user-error "max_samples must be a non-negative integer: %S" max-samples))
+    (unless (or (null max-findings) (and (integerp max-findings) (>= max-findings 0)))
+      (user-error "max_findings must be a non-negative integer: %S" max-findings))
+    (list :summary summary
+          :min-severity min-sev
+          :max-samples max-samples
+          :max-findings max-findings)))
+
+(defun builder-mcp--strip-plist-key (plist key)
+  "Return a shallow copy of PLIST without KEY and its value."
+  (let ((out nil)
+        (cur plist))
+    (while cur
+      (unless (eq (car cur) key)
+        (setq out (cons (cadr cur) (cons (car cur) out))))
+      (setq cur (cddr cur)))
+    (nreverse out)))
+
+(defun builder-mcp--lookup-route-port (target-id)
+  "Return the localhost TCP port registered for TARGET-ID, or signal."
+  (let ((has-port-fn (fboundp 'mcpkit-proxy--route-port))
+        (has-list-fn (fboundp 'mcpkit-proxy-list-routes)))
+    (unless (or has-port-fn has-list-fn)
+      (error "mcpkit-proxy route lookup is unavailable"))
+    (let ((port (or (and has-port-fn (mcpkit-proxy--route-port target-id))
+                    (when has-list-fn
+                      (when-let* ((entry (seq-find
+                                          (lambda (route)
+                                            (equal (plist-get route :target_id)
+                                                   target-id))
+                                          (mcpkit-proxy-list-routes))))
+                        (plist-get entry :port))))))
+      (unless (and (integerp port) (> port 0))
+        (error "Unknown target_id: %s" target-id))
+      port)))
+
+(defun builder-mcp--decode-tool-text (text)
+  "Decode MCP tool text payload TEXT as JSON, Lisp plist, or raw string."
+  (let ((trimmed (string-trim (or text ""))))
+    (cond
+     ((or (string-prefix-p "{" trimmed)
+          (string-prefix-p "[" trimmed))
+      (condition-case nil
+          (json-parse-string trimmed
+                             :object-type 'plist
+                             :false-object :json-false
+                             :null-object nil)
+        (error text)))
+     ((string-prefix-p "(" trimmed)
+      (condition-case nil
+          (let ((parsed (read-from-string trimmed)))
+            (if (and (listp (car parsed))
+                     (= (cdr parsed) (length trimmed)))
+                (car parsed)
+              text))
+        (error text)))
+     (t text))))
+
+(defun builder-mcp--extract-content-text (content)
+  "Return the first text string in MCP CONTENT vector or list, or nil."
+  (when-let* ((items (builder-mcp--list content))
+              (block (seq-find (lambda (item)
+                                 (and (listp item) (stringp (plist-get item :text))))
+                               items)))
+    (plist-get block :text)))
+
+(defun builder-mcp--decode-rpc-result (result target-id port)
+  "Convert JSON-RPC RESULT plist from TARGET-ID:PORT into (ERR . VALUE)."
+  (cond
+   ((null result)
+    (cons (format "Malformed JSON-RPC response from target %s (port %d): missing result"
+                  target-id port)
+          nil))
+   ((eq (plist-get result :isError) t)
+    (cons (or (builder-mcp--extract-content-text (plist-get result :content))
+              (format "Remote elisp_validate failed on target %s (port %d)"
+                      target-id port))
+          nil))
+   ((plist-member result :structuredContent)
+    (cons nil (plist-get result :structuredContent)))
+   ((plist-member result :content)
+    (if-let* ((text (builder-mcp--extract-content-text (plist-get result :content))))
+        (cons nil (builder-mcp--decode-tool-text text))
+      (cons nil result)))
+   (t (cons nil result))))
+
+(defun builder-mcp--decode-proxy-response (status buf target-id port)
+  "Decode `url-retrieve' STATUS and BUF from TARGET-ID:PORT as (ERR . VALUE)."
+  (if (not (buffer-live-p buf))
+      (cons (format "No HTTP response buffer from target %s (port %d)"
+                    target-id port)
+            nil)
+    (with-current-buffer buf
+      (goto-char (point-min))
+      (let* ((http-code (when (looking-at "HTTP/[0-9.]+[[:space:]]+\\([0-9]+\\)")
+                          (string-to-number (match-string 1))))
+             (sep (re-search-forward "\r?\n\r?\n" nil t))
+             (body (if sep
+                       (string-trim (buffer-substring-no-properties (point) (point-max)))
+                     ""))
+             (rpc (when (and sep (not (string-empty-p body)))
+                    (condition-case nil
+                        (json-parse-string body
+                                           :object-type 'plist
+                                           :false-object :json-false
+                                           :null-object nil)
+                      (error nil))))
+             (rpc-err (and (listp rpc) (plist-get rpc :error)))
+             (status-err (plist-get status :error)))
+        (cond
+         (rpc-err
+          (cons (or (and (listp rpc-err) (plist-get rpc-err :message))
+                    (format "%S" rpc-err))
+                nil))
+         (status-err
+          (cons (format "Proxy request to target %s (port %d) failed: %S"
+                        target-id port status-err)
+                nil))
+         ((not sep)
+          (cons (format "No HTTP response from target %s (port %d)"
+                        target-id port)
+                nil))
+         ((and http-code (>= http-code 400))
+          (cons (format "HTTP %d from target %s (port %d): %s"
+                        http-code target-id port body)
+                nil))
+         ((string-empty-p body)
+          (cons (format "Empty response from target %s (port %d)"
+                        target-id port)
+                nil))
+         ((null rpc)
+          (cons (format "Invalid JSON response from target %s (port %d): %s"
+                        target-id port body)
+                nil))
+         (t
+          (builder-mcp--decode-rpc-result (plist-get rpc :result)
+                                          target-id port)))))))
+
+(defun builder-mcp--forward-elisp-validate (target-id args done)
+  "Asynchronously forward `elisp_validate' ARGS to TARGET-ID and invoke DONE."
+  (condition-case err
+      (let* ((port (builder-mcp--lookup-route-port target-id))
+             (fwd-args (builder-mcp--strip-plist-key args :target_id))
+             (payload (list :jsonrpc "2.0"
+                            :id (format "elisp-validate-%d"
+                                        (random most-positive-fixnum))
+                            :method "tools/call"
+                            :params (list :name "builder__elisp_validate"
+                                          :arguments (or fwd-args
+                                                         (make-hash-table)))))
+             (target-url (format "http://127.0.0.1:%d/mcp" port))
+             (timeout builder-mcp-proxy-timeout)
+             (finished nil)
+             (timer nil)
+             (resp-buf nil)
+             (cleanup
+              (lambda ()
+                (when timer
+                  (cancel-timer timer)
+                  (setq timer nil))
+                (when (buffer-live-p resp-buf)
+                  (when-let* ((proc (get-buffer-process resp-buf)))
+                    (when (process-live-p proc)
+                      (ignore-errors (delete-process proc))))
+                  (kill-buffer resp-buf))
+                (setq resp-buf nil)))
+             (finish
+              (lambda (failure value)
+                (unless finished
+                  (setq finished t)
+                  (funcall cleanup)
+                  (funcall done failure value)))))
+        (builder-mcp--on-cancel
+         (lambda ()
+           (unless finished
+             (setq finished t)
+             (funcall cleanup))))
+        (setq timer
+              (run-with-timer
+               timeout nil
+               (lambda ()
+                 (funcall finish
+                          (format "Timed out forwarding elisp_validate to target %s (port %d) after %ss"
+                                  target-id port timeout)
+                          nil))))
+        (let ((url-request-method "POST")
+              (url-request-extra-headers
+               '(("Content-Type" . "application/json; charset=utf-8")))
+              (url-request-data
+               (encode-coding-string (mcpkit--serialize-response payload) 'utf-8)))
+          (let ((buf (url-retrieve
+                      target-url
+                      (lambda (status)
+                        (let ((cb-buf (current-buffer)))
+                          (when (buffer-live-p cb-buf)
+                            (setq resp-buf cb-buf))
+                          (if finished
+                              (when (buffer-live-p cb-buf)
+                                (kill-buffer cb-buf))
+                            (pcase-let ((`(,failure . ,value)
+                                         (builder-mcp--decode-proxy-response
+                                          status cb-buf target-id port)))
+                              (funcall finish failure value)))))
+                      nil t t)))
+            (if finished
+                (when (buffer-live-p buf)
+                  (kill-buffer buf))
+              (setq resp-buf buf)))))
+    (error
+     (funcall done (error-message-string err) nil))))
+
 (mcpkit-register-tool 'elisp_preflight 'builder
-  :description "Lint an Elisp package: check-parens, byte-compile, checkdoc, package-lint and relint (when installed), plus builder static checks. Returns structured findings (file, line, severity, message, tool); line 0 means unknown. Only errors fail the run; tools not installed are listed under skipped. Defaults to isolated=true (non-blocking fresh subprocess, immune to this session's state). Pass isolated=false to opt into the faster cached in-process check (`cached' counts answered checks; pass cache=false to force). strict=true enables all byte-compiler warnings (including free-vars and docstrings-wide) and fails on warnings to match CI."
+  :description "Lint an Elisp package: check-parens, byte-compile, checkdoc, package-lint and relint (when installed), plus builder static checks. Returns structured findings (file, line, severity, message, tool, rule); line 0 means unknown. Only errors fail the run; advisory complexity/style checks carry severity \"info\" and are rolled into style_summary. Tools not installed are listed under skipped. Defaults to isolated=true, summary=false, min_severity=\"info\". Pass isolated=false for cached in-process checks, summary=true to keep findings compact, or strict=true to treat byte-compile warnings (including free-vars and docstrings-wide) as errors."
   :input-schema '(:type "object"
                   :properties (:directory (:type "string" :description "Package root (defaults to the daemon's default-directory)")
                                :files (:type "array" :items (:type "string")
@@ -457,76 +702,127 @@ Handles both `:json-false' and JSON `false' decoded as `nil'."
                                        :description "Subset of checks to run (default all)")
                                :cache (:type "boolean" :description "Reuse findings for unchanged files when isolated=false (default true)")
                                :isolated (:type "boolean" :description "Run in a fresh emacs subprocess (default true)")
-                               :strict (:type "boolean" :description "Treat all byte-compile warnings including free-vars and docstrings-wide as errors (default false)"))
+                               :strict (:type "boolean" :description "Treat all byte-compile warnings including free-vars and docstrings-wide as errors (default false)")
+                               :summary (:type "boolean" :description "Compact output: default min_severity to warning while summarizing advisory info checks (default false)")
+                               :min_severity (:type "string" :enum ["error" "warning" "info"]
+                                              :description "Minimum severity included in findings (default info, or warning when summary=true)")
+                               :max_samples (:type "integer" :description "Max sample entries per rule in style_summary (default 3)")
+                               :max_findings (:type "integer" :description "Max findings returned while preserving all error findings"))
                   :required [])
   :async t
   :task-support (lambda (a) (builder-mcp--flag a :isolated t))
   (require 'builder-elisp-check)
-  (let ((dir (builder-mcp--directory args))
-        (files (builder-mcp--list (plist-get args :files)))
-        (tools (mapcar #'intern (builder-mcp--list (plist-get args :tools))))
-        (strict (builder-mcp--flag args :strict nil)))
-    (if (builder-mcp--flag args :isolated t)
-        (builder-mcp--run-batch-async
-         `(progn (require 'builder-elisp-check)
-                 (let ((builder-elisp-check-use-cache nil))
-                   (builder-elisp-check-package ,dir :files ',files :tools ',tools :strict ,strict)))
-         done)
-      (let ((builder-elisp-check-use-cache (builder-mcp--flag args :cache t)))
-        (funcall done nil
-                 (builder-elisp-check-package dir :files files :tools tools :strict strict))))))
+  (condition-case err
+      (let* ((dir (builder-mcp--directory args))
+             (files (builder-mcp--list (plist-get args :files)))
+             (tools (seq-map #'intern (builder-mcp--list (plist-get args :tools))))
+             (strict (builder-mcp--flag args :strict nil))
+             (opts (builder-mcp--check-options args nil))
+             (summary (plist-get opts :summary))
+             (min-sev (plist-get opts :min-severity))
+             (max-samples (plist-get opts :max-samples))
+             (max-findings (plist-get opts :max-findings)))
+        (if (builder-mcp--flag args :isolated t)
+            (builder-mcp--run-batch-async
+             `(progn (require 'builder-elisp-check)
+                     (let ((builder-elisp-check-use-cache nil))
+                       (builder-elisp-check-package ,dir
+                                                    :files ',files
+                                                    :tools ',tools
+                                                    :strict ,strict
+                                                    :summary ,summary
+                                                    :min-severity ,min-sev
+                                                    :max-samples ,max-samples
+                                                    :max-findings ,max-findings)))
+             done)
+          (let ((builder-elisp-check-use-cache (builder-mcp--flag args :cache t)))
+            (funcall done nil
+                     (builder-elisp-check-package dir
+                                                  :files files
+                                                  :tools tools
+                                                  :strict strict
+                                                  :summary summary
+                                                  :min-severity min-sev
+                                                  :max-samples max-samples
+                                                  :max-findings max-findings)))))
+    (error (funcall done (error-message-string err) nil))))
 
 (mcpkit-register-tool 'elisp_validate 'builder
-  :description "Pre-commit CI validation gate for an Elisp package or Emacs config in one call: runs isolated strict preflight (check-parens, byte-compile with free-vars/docstrings-wide matching CI fail-on-warning, and static checks including all-line docstring widths and test-file load-path hygiene) plus isolated ERT tests. Returns structured status, preflight findings, and test counts/failures."
+  :description "Pre-commit CI validation gate for an Elisp package or Emacs config in one call: runs isolated async fresh --batch strict preflight (check-parens, byte-compile with free-vars/docstrings-wide matching CI fail-on-warning, and static checks separating CI-gating errors from advisory \"info\" complexity/style findings) plus isolated ERT tests. Defaults to summary=true and min_severity=\"warning\" so findings stay compact while rolling advisory style checks into style_summary; pass min_severity=\"info\" or summary=false for full findings. Pass target_id to proxy-forward asynchronously to a registered mcpkit-proxy daemon/sprite."
   :input-schema '(:type "object"
                   :properties (:directory (:type "string" :description "Package or Emacs config root (defaults to the daemon's default-directory)")
+                               :target_id (:type "string" :description "Optional mcpkit-proxy target ID to forward validation asynchronously to another daemon/sprite")
                                :tests (:type "boolean" :description "Also run isolated ERT tests (default true)")
                                :selector (:type "string" :description "Optional ERT test-name regexp to narrow tests")
-                               :strict (:type "boolean" :description "Override CI fail-on-warning detection (defaults to CI workflow setting, or true)"))
+                               :strict (:type "boolean" :description "Override CI fail-on-warning detection (defaults to CI workflow setting, or true)")
+                               :summary (:type "boolean" :description "Compact output: default min_severity to warning while summarizing advisory info checks (default true)")
+                               :min_severity (:type "string" :enum ["error" "warning" "info"]
+                                              :description "Minimum severity included in preflight findings (default warning, or info when summary=false)")
+                               :max_samples (:type "integer" :description "Max sample entries per rule in style_summary (default 3)")
+                               :max_findings (:type "integer" :description "Max preflight findings returned while preserving all error findings"))
                   :required [])
   :async t
   :task-support 'optional
-  (require 'builder-elisp-check)
-  (let* ((start (float-time))
-         (dir (file-name-as-directory (expand-file-name (builder-mcp--directory args))))
-         (run-tests (builder-mcp--flag args :tests t))
-         (strict (if (plist-member args :strict)
-                     (builder-mcp--flag args :strict t)
-                   (builder-elisp-check--ci-fail-on-warning-p dir)))
-         (selector (plist-get args :selector))
-         (cancelled nil)
-         (active-proc nil))
-    (builder-mcp--on-cancel
-     (lambda ()
-       (setq cancelled t)
-       (when (process-live-p active-proc)
-         (kill-process active-proc))))
-    (unless cancelled
-      (setq active-proc
-            (builder-emacs-conf--fast-batch-eval-async
-             `(progn (require 'builder-elisp-check)
-                     (let ((builder-elisp-check-use-cache nil))
-                       (builder-elisp-check-package ,dir :tools '(parens compile static)
-                                                    :strict ,strict)))
-             (lambda (preflight)
-               (unless cancelled
-                 (let ((finish
-                        (lambda (tests)
-                          (unless cancelled
-                            (let ((ok (and (equal (plist-get preflight :status) "ok")
-                                           (or (not run-tests)
-                                               (equal (plist-get tests :status) "ok")))))
-                              (funcall done nil
-                                       (list :status (if ok "ok" "failed")
-                                             :success (if ok t :json-false)
-                                             :root dir :strict (if strict t :json-false)
-                                             :preflight preflight :tests tests
-                                             :elapsed_ms (round (* 1000 (- (float-time) start))))))))))
-                   (if (not run-tests)
-                       (funcall finish nil)
-                     (setq active-proc
-                           (builder-emacs-conf-package-test-report-async
-                            finish dir :selector selector)))))))))))
+  (let ((target-id (plist-get args :target_id)))
+    (cond
+     ((and target-id (not (stringp target-id)))
+      (funcall done "target_id must be a string" nil))
+     ((and (stringp target-id) (not (string-empty-p target-id)))
+      (builder-mcp--forward-elisp-validate target-id args done))
+     (t
+      (require 'builder-elisp-check)
+      (condition-case err
+          (let* ((start (float-time))
+                 (dir (file-name-as-directory (expand-file-name (builder-mcp--directory args))))
+                 (run-tests (builder-mcp--flag args :tests t))
+                 (strict (if (plist-member args :strict)
+                             (builder-mcp--flag args :strict t)
+                           (builder-elisp-check--ci-fail-on-warning-p dir)))
+                 (opts (builder-mcp--check-options args t))
+                 (summary (plist-get opts :summary))
+                 (min-sev (plist-get opts :min-severity))
+                 (max-samples (plist-get opts :max-samples))
+                 (max-findings (plist-get opts :max-findings))
+                 (selector (plist-get args :selector))
+                 (cancelled nil)
+                 (active-proc nil))
+            (builder-mcp--on-cancel
+             (lambda ()
+               (setq cancelled t)
+               (when active-proc
+                 (builder-isolate-elisp--cancel-handle active-proc))))
+            (unless cancelled
+              (setq active-proc
+                    (builder-emacs-conf--fast-batch-eval-async
+                     `(progn (require 'builder-elisp-check)
+                             (let ((builder-elisp-check-use-cache nil))
+                               (builder-elisp-check-package ,dir
+                                                            :tools '(parens compile static)
+                                                            :strict ,strict
+                                                            :summary ,summary
+                                                            :min-severity ,min-sev
+                                                            :max-samples ,max-samples
+                                                            :max-findings ,max-findings)))
+                     (lambda (preflight)
+                       (unless cancelled
+                         (let ((finish
+                                (lambda (tests)
+                                  (unless cancelled
+                                    (let ((ok (and (equal (plist-get preflight :status) "ok")
+                                                   (or (not run-tests)
+                                                       (equal (plist-get tests :status) "ok")))))
+                                      (funcall done nil
+                                               (list :status (if ok "ok" "failed")
+                                                     :success (if ok t :json-false)
+                                                     :root dir :strict (if strict t :json-false)
+                                                     :preflight preflight :tests tests
+                                                     :elapsed_ms (round (* 1000 (- (float-time) start))))))))))
+                           (if (not run-tests)
+                               (funcall finish nil)
+                             (setq active-proc
+                                   (builder-emacs-conf-package-test-report-async
+                                    finish dir :selector selector))))))))))
+        (error (funcall done (error-message-string err) nil)))))))
 
 (mcpkit-register-tool 'builder_package_build 'builder
   :description "Build an installable .tar for an Elisp package into build/packages/ (from git HEAD; uncommitted changes are not included), or clean build artifacts (build/, .cache/, *.elc). action is build (default), clean or rebuild."

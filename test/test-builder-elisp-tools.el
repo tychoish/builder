@@ -807,9 +807,9 @@
                                        :arguments (:root ,slow-root)))
                             sid))
                      (tid (plist-get (plist-get (plist-get call :body) :result) :taskId))
-                     (proc (car spawned)))
-                (should (processp proc))
-                (should (process-live-p proc))
+                     (job (car spawned)))
+                (should (sprite-worker-job-p job))
+                (should (sprite-worker-job-live-p job))
                 (let ((cancel-ack (plist-get
                                    (plist-get
                                     (builder-tools-test--http-post
@@ -821,7 +821,7 @@
                                    :result)))
                   (should (equal (plist-get cancel-ack :status) "cancelled"))
                   (accept-process-output nil 0.1)
-                  (should-not (process-live-p proc))))))
+                  (should-not (sprite-worker-job-live-p job))))))
           ;; 3. Cancel elisp_validate during phase 1 skips phase 2 tests
           (let ((phase2-called nil)
                 (spawned nil)
@@ -936,23 +936,207 @@
       (should-not (memq 'max-nesting-depth rules)))))
 
 (ert-deftest builder-test/check-package-surfaces-static-complexity-warnings ()
-  "`builder-elisp-check-package' emits warning findings with lines for complexity."
+  "`builder-elisp-check-package' emits advisory info findings for complexity."
   (builder-tools-test--with-dir tmp
     (builder-tools-test--package
      tmp "demo"
      "(defun demo-nest (a b c d e)\n  \"Too deep.\"\n  (when a (when b (when c (when d (when e 1))))))")
     (let* ((builder-elisp-check-use-cache nil)
            (res (builder-elisp-check-package tmp :tools '(static)))
-           (findings (builder-tools-test--tools res "static")))
-      ;; Warnings do not fail the package check unless severity is set to error.
+           (findings (builder-tools-test--tools res "static"))
+           (summary (append (plist-get res :style_summary) nil)))
+      ;; Advisory complexity checks carry severity "info" and do not fail.
       (should (equal (plist-get res :status) "ok"))
       (should (= (plist-get res :errors) 0))
-      (should (>= (plist-get res :warnings) 1))
+      (should (= (plist-get res :warnings) 0))
+      (should (>= (plist-get res :style_warnings) 1))
+      (should (= (plist-get res :truncated_findings) 0))
       (should (seq-some (lambda (f)
-                          (and (equal (plist-get f :severity) "warning")
+                          (and (equal (plist-get f :severity) "info")
+                               (equal (plist-get f :rule) "max-nesting-depth")
                                (> (plist-get f :line) 0)
                                (string-match-p "max-nesting-depth" (plist-get f :message))))
-                        findings)))))
+                        findings))
+      (should (seq-some (lambda (g)
+                          (and (equal (plist-get g :rule) "max-nesting-depth")
+                               (equal (plist-get g :severity) "info")
+                               (= (plist-get g :count) 1)
+                               (= (length (plist-get g :samples)) 1)))
+                        summary)))))
+
+(ert-deftest builder-test/check-package-strict-separates-info-from-errors ()
+  "Under `:strict t', advisory info findings do not fail while errors do."
+  (builder-tools-test--with-dir tmp
+    (builder-tools-test--package
+     tmp "demo"
+     "(defun demo-nest (a b c d e)\n  \"Too deep.\"\n  (when a (when b (when c (when d (when e 1))))))")
+    (let* ((builder-elisp-check-use-cache nil)
+           (ok-res (builder-elisp-check-package
+                    tmp :tools '(parens compile static) :strict t)))
+      (should (equal (plist-get ok-res :status) "ok"))
+      (should (= (plist-get ok-res :errors) 0))
+      (should (= (plist-get ok-res :warnings) 0))
+      (should (>= (plist-get ok-res :style_warnings) 1))
+      (should (seq-some (lambda (g)
+                          (equal (plist-get g :rule) "max-nesting-depth"))
+                        (append (plist-get ok-res :style_summary) nil))))
+    ;; Add a real CI-gating static error (wide docstring) alongside complexity.
+    (builder-tools-test--package
+     tmp "demo"
+     (format "(defun demo-nest (a b c d e)\n  \"%s\"\n  (when a (when b (when c (when d (when e 1))))))"
+             (make-string 90 ?w)))
+    (let* ((builder-elisp-check-use-cache nil)
+           (bad-res (builder-elisp-check-package
+                     tmp :tools '(static) :strict t :summary t))
+           (findings (append (plist-get bad-res :findings) nil)))
+      (should (equal (plist-get bad-res :status) "failed"))
+      (should (>= (plist-get bad-res :errors) 1))
+      (should (>= (plist-get bad-res :style_warnings) 1))
+      (should (seq-some (lambda (f)
+                          (and (equal (plist-get f :severity) "error")
+                               (equal (plist-get f :rule) "docstrings-wide")))
+                        findings))
+      (should-not (seq-some (lambda (f)
+                              (equal (plist-get f :severity) "info"))
+                            findings))
+      (should (seq-some (lambda (g)
+                          (equal (plist-get g :rule) "max-nesting-depth"))
+                        (append (plist-get bad-res :style_summary) nil))))
+    ;; Real compiler warning remains "warning" when not strict.
+    (builder-tools-test--package
+     tmp "demo"
+     "(defun demo-nest (a b c d e)\n  \"Too deep.\"\n  (demo-unknown-sym)\n  (when a (when b (when c (when d (when e 1))))))")
+    (let* ((builder-elisp-check-use-cache nil)
+           (warn-res (builder-elisp-check-package
+                      tmp :tools '(compile static) :strict nil)))
+      (should (equal (plist-get warn-res :status) "ok"))
+      (should (= (plist-get warn-res :errors) 0))
+      (should (= (plist-get warn-res :warnings) 1))
+      (should (>= (plist-get warn-res :style_warnings) 1)))))
+
+(ert-deftest builder-test/check-package-static-ci-and-test-rules ()
+  "Package-level static errors carry `:severity \"error\"' and rule names."
+  (builder-tools-test--with-dir base
+    (let ((tmp (expand-file-name "demo/" base)))
+      (builder-tools-test--write
+       (expand-file-name "demo.el" tmp)
+       ";;; demo.el --- Demo -*- lexical-binding: t; -*-\n;; Package-Requires: ((emacs \"29.1\") (mcpkit \"0.1\"))\n(provide 'demo)\n")
+      (builder-tools-test--write
+       (expand-file-name ".github/workflows/ci.yml" tmp)
+       "steps:\n  - uses: tychoish/elisp-ci@main\n")
+      (builder-tools-test--write
+       (expand-file-name "test/test-helper.el" tmp)
+       "(provide 'test-helper)\n")
+      (builder-tools-test--write
+       (expand-file-name "test/test-bad.el" tmp)
+       "(require 'ert)\n(require 'test-helper)\n")
+      (let* ((builder-elisp-check-use-cache nil)
+             (res (builder-elisp-check-package tmp :tools '(static)))
+             (findings (builder-tools-test--tools res "static")))
+        (should (equal (plist-get res :status) "failed"))
+        (should (= (plist-get res :errors) 2))
+        (should (seq-some (lambda (f)
+                            (and (equal (plist-get f :severity) "error")
+                                 (equal (plist-get f :rule) "ci-workflow")))
+                          findings))
+        (should (seq-some (lambda (f)
+                            (and (equal (plist-get f :severity) "error")
+                                 (equal (plist-get f :rule) "test-helper-load-path")))
+                          findings))))))
+
+(ert-deftest builder-test/check-package-summary-min-severity-and-samples ()
+  "`:summary', `:min-severity', and `:max-samples' shape compact output."
+  (builder-tools-test--with-dir tmp
+    (builder-tools-test--package
+     tmp "demo"
+     (string-join
+      '("(defun demo-a (a b c d e) \"Doc.\" (when a (when b (when c (when d (when e 1))))))"
+        "(defun demo-b (a b c d e) \"Doc.\" (when a (when b (when c (when d (when e 1))))))"
+        "(defun demo-c (a b c d e) \"Doc.\" (when a (when b (when c (when d (when e 1))))))"
+        "(defun demo-d (a b c d e) \"Doc.\" (when a (when b (when c (when d (when e 1))))))")
+      "\n"))
+    (let* ((builder-elisp-check-use-cache nil)
+           (compact (builder-elisp-check-package tmp :tools '(static) :summary t))
+           (one (builder-elisp-check-package tmp :tools '(static) :summary t :max-samples 1))
+           (zero (builder-elisp-check-package tmp :tools '(static) :summary t :max-samples 0))
+           (full (builder-elisp-check-package tmp :tools '(static) :summary t :min-severity "info"))
+           (group (car (append (plist-get compact :style_summary) nil)))
+           (group-one (car (append (plist-get one :style_summary) nil)))
+           (group-zero (car (append (plist-get zero :style_summary) nil))))
+      (should (= (length (plist-get compact :findings)) 0))
+      (should (= (plist-get compact :style_warnings) 4))
+      (should (equal (plist-get group :rule) "max-nesting-depth"))
+      (should (= (plist-get group :count) 4))
+      (should (= (length (plist-get group :samples)) 3))
+      (should (= (length (plist-get group-one :samples)) 1))
+      (should (= (length (plist-get group-zero :samples)) 0))
+      (should (= (length (plist-get full :findings)) 4)))))
+
+(ert-deftest builder-test/check-package-max-findings-preserves-errors ()
+  "`:max-findings' keeps all error findings before truncating lower severities."
+  (builder-tools-test--with-dir tmp
+    (builder-tools-test--package
+     tmp "demo"
+     (format (concat "(defun demo-e1 () \"%s\" (demo-miss-1))\n"
+                     "(defun demo-e2 () \"%s\" (demo-miss-2))\n"
+                     "(defun demo-i1 (a b c d e) \"Doc.\" (when a (when b (when c (when d (when e 1))))))\n")
+             (make-string 90 ?x)
+             (make-string 90 ?y)))
+    (let* ((builder-elisp-check-use-cache nil)
+           (uncapped (builder-elisp-check-package tmp :tools '(compile static)))
+           (err-count (plist-get uncapped :errors))
+           (total (length (plist-get uncapped :findings)))
+           (cap-tight (builder-elisp-check-package
+                       tmp :tools '(compile static) :max-findings 1))
+           (cap-mid (builder-elisp-check-package
+                     tmp :tools '(compile static) :max-findings (1+ err-count))))
+      (should (= err-count 2))
+      (should (> total 3))
+      (should (= (plist-get uncapped :truncated_findings) 0))
+      ;; Even when max-findings < error count, all errors survive.
+      (should (= (length (plist-get cap-tight :findings)) err-count))
+      (should (seq-every-p (lambda (f) (equal (plist-get f :severity) "error"))
+                           (append (plist-get cap-tight :findings) nil)))
+      (should (= (plist-get cap-tight :truncated_findings) (- total err-count)))
+      ;; When max-findings > error count, warnings are kept before info.
+      (should (= (length (plist-get cap-mid :findings)) (1+ err-count)))
+      (should (= (plist-get cap-mid :truncated_findings) (- total (1+ err-count))))
+      (should (seq-some (lambda (f) (equal (plist-get f :severity) "warning"))
+                        (append (plist-get cap-mid :findings) nil)))
+      (should-not (seq-some (lambda (f) (equal (plist-get f :severity) "info"))
+                            (append (plist-get cap-mid :findings) nil))))))
+
+(ert-deftest builder-test/mcp-compact-output-defaults ()
+  "`elisp_validate' defaults to compact output; `elisp_preflight' defaults to full."
+  (builder-tools-test--with-dir base
+    (let ((tmp (expand-file-name "demo/" base)))
+      (builder-tools-test--package
+       tmp "demo"
+       "(defun demo-nest (a b c d e)\n  \"Too deep.\"\n  (when a (when b (when c (when d (when e 1))))))")
+      (let* ((val-default (builder-mcp-call-tool
+                           'elisp_validate (list :directory tmp :tests :json-false)))
+             (val-full-flag (builder-mcp-call-tool
+                             'elisp_validate
+                             (list :directory tmp :tests :json-false :summary :json-false)))
+             (val-full-sev (builder-mcp-call-tool
+                            'elisp_validate
+                            (list :directory tmp :tests :json-false :min_severity "info")))
+             (pre-default (builder-mcp-call-tool
+                           'elisp_preflight
+                           (list :directory tmp :isolated :json-false :tools ["static"])))
+             (pre-compact (builder-mcp-call-tool
+                           'elisp_preflight
+                           (list :directory tmp :isolated :json-false
+                                 :tools ["static"] :summary t :max_samples 1))))
+        (should (equal (plist-get val-default :status) "ok"))
+        (should (= (length (plist-get (plist-get val-default :preflight) :findings)) 0))
+        (should (>= (plist-get (plist-get val-default :preflight) :style_warnings) 1))
+        (should (>= (length (plist-get (plist-get val-full-flag :preflight) :findings)) 1))
+        (should (>= (length (plist-get (plist-get val-full-sev :preflight) :findings)) 1))
+        (should (>= (length (plist-get pre-default :findings)) 1))
+        (should (= (length (plist-get pre-compact :findings)) 0))
+        (should (= (length (plist-get (aref (plist-get pre-compact :style_summary) 0) :samples))
+                   1))))))
 
 (provide 'test-builder-elisp-tools)
 ;;; test-builder-elisp-tools.el ends here

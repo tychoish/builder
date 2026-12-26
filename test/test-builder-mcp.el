@@ -577,5 +577,293 @@
         (should (= (plist-get res :unused_count) 1))
         (should (equal (plist-get res :unused_packages) ["orphan-pkg"]))))))
 
+(ert-deftest builder-mcp-test/characterize-batch-real-pid-and-cancel ()
+  "Characterize real child PID isolation and cancel hooks in batch runner."
+  (let (res done-p)
+    (builder-mcp--run-batch-async
+     '(emacs-pid)
+     (lambda (err val) (setq res (cons err val) done-p t)))
+    (let ((deadline (+ (float-time) 10)))
+      (while (and (not done-p) (< (float-time) deadline))
+        (accept-process-output nil 0.02)))
+    (should done-p)
+    (should-not (car res))
+    (should (integerp (cdr res)))
+    (should (/= (cdr res) (emacs-pid))))
+  ;; Cancel before spawn prevents invoking the runner at all.
+  (let (spawned calls cancel-fn)
+    (cl-letf (((symbol-function 'builder-mcp--on-cancel)
+               (lambda (fn) (setq cancel-fn fn) (funcall fn)))
+              ((symbol-function 'builder-emacs-conf--fast-batch-eval-async)
+               (lambda (&rest _) (setq spawned t) nil)))
+      (builder-mcp--run-batch-async
+       '(ignore) (lambda (err val) (push (cons err val) calls)))
+      (should cancel-fn)
+      (should-not spawned)
+      (should-not calls)))
+  ;; Cancel during flight suppresses delivery and kills live process.
+  (let (cancel-fn saved-cb killed calls)
+    (cl-letf (((symbol-function 'builder-mcp--on-cancel)
+               (lambda (fn) (setq cancel-fn fn)))
+              ((symbol-function 'builder-isolate-elisp--cancel-handle)
+               (lambda (p) (setq killed p)))
+              ((symbol-function 'builder-emacs-conf--fast-batch-eval-async)
+               (lambda (_form cb) (setq saved-cb cb) 'fake-proc)))
+      (builder-mcp--run-batch-async
+       '(ignore) (lambda (err val) (push (cons err val) calls)))
+      (funcall cancel-fn)
+      (should (eq killed 'fake-proc))
+      (funcall saved-cb '(t . "late"))
+      (should-not calls))))
+
+(defun builder-mcp-test--wait (pred)
+  "Wait up to 10 seconds for PRED to return non-nil."
+  (let ((deadline (+ (float-time) 10)))
+    (while (and (not (funcall pred)) (< (float-time) deadline))
+      (accept-process-output nil 0.02))))
+
+(ert-deftest builder-mcp-test/real-child-form-and-failure ()
+  "The real worker returns values and maps child errors to error plists."
+  (let (res)
+    (builder-emacs-conf--fast-batch-eval-async
+     '(list 1 (featurep 'builder-isolate-elisp)) (lambda (r) (setq res r)))
+    (builder-mcp-test--wait (lambda () res))
+    (should (equal res '(1 t))))
+  (let (res)
+    (builder-emacs-conf--fast-batch-eval-async
+     '(error "child boom") (lambda (r) (setq res r)))
+    (builder-mcp-test--wait (lambda () res))
+    (should (equal (plist-get res :status) "error"))
+    (should (string-match-p "child boom" (plist-get res :error)))))
+
+(ert-deftest builder-mcp-test/real-cancel-suppresses-delivery ()
+  "Cancelling a real in-flight job suppresses DONE."
+  (let (cancel-fn calls)
+    (cl-letf (((symbol-function 'builder-mcp--on-cancel)
+               (lambda (fn) (setq cancel-fn fn))))
+      (builder-mcp--run-batch-async
+       '(progn (sleep-for 30) 1)
+       (lambda (err val) (push (cons err val) calls)))
+      (funcall cancel-fn)
+      (accept-process-output nil 0.3)
+      (should-not calls))))
+
+(ert-deftest builder-mcp-test/cancel-handle-kinds ()
+  "The cancel handle dispatches on jobs and processes."
+  (let ((job (sprite-worker-job--make :name "bt-job"))
+        cancelled)
+    (cl-letf (((symbol-function 'sprite-worker-cancel)
+               (lambda (h) (setq cancelled h))))
+      (builder-isolate-elisp--cancel-handle job)
+      (should (eq cancelled job))))
+  (let ((proc (start-process "bt-sleep" nil "sleep" "30")))
+    (builder-isolate-elisp--cancel-handle proc)
+    (should-not (process-live-p proc)))
+  (should-not (builder-isolate-elisp--cancel-handle nil)))
+
+(ert-deftest builder-mcp-test/transform-error-becomes-failure ()
+  "A signalling TRANSFORM yields a failure message, DONE called once."
+  (let (saved-cb calls)
+    (cl-letf (((symbol-function 'builder-emacs-conf--fast-batch-eval-async)
+               (lambda (_form cb) (setq saved-cb cb) nil)))
+      (builder-mcp--run-batch-async
+       '(ignore) (lambda (err val) (push (cons err val) calls))
+       (lambda (_r) (error "bad transform")))
+      (funcall saved-cb '(:x 1))
+      (should (equal calls '(("bad transform")))))))
+
+(ert-deftest builder-mcp-test/compile-result-shapes ()
+  "Transport errors and (SUCCESS . LOG) conses stay distinct."
+  (cl-letf (((symbol-function 'builder-emacs-conf--report-log) #'ignore))
+    (let ((err (builder-mcp--compile-result
+                '(:status "error" :error "spawn failed") "a.el" (float-time)))
+          (ok (builder-mcp--compile-result '(t . "fine") "a.el" (float-time)))
+          (bad (builder-mcp--compile-result '(nil . "warn") "a.el" (float-time))))
+      (should (equal (plist-get err :status) "error"))
+      (should (equal (plist-get err :log) "spawn failed"))
+      (should (equal (plist-get ok :status) "ok"))
+      (should (eq (plist-get ok :success) t))
+      (should (equal (plist-get bad :log) "warn"))
+      (should (eq (plist-get bad :success) :json-false)))))
+
+(ert-deftest builder-mcp-test/characterize-mcp-error-and-done-exception ()
+  "Characterize :mcp-error unpacking and callback exception propagation."
+  (let (saved-cb calls)
+    (cl-letf (((symbol-function 'builder-emacs-conf--fast-batch-eval-async)
+               (lambda (_form cb) (setq saved-cb cb) nil)))
+      (builder-mcp--run-batch-async
+       '(ignore) (lambda (err val) (push (cons err val) calls)))
+      (funcall saved-cb '(:mcp-error t :error "boom"))
+      (should (equal calls '(("boom")))))
+    (setq calls nil)
+    (cl-letf (((symbol-function 'builder-emacs-conf--fast-batch-eval-async)
+               (lambda (_form cb) (setq saved-cb cb) nil)))
+      (builder-mcp--run-batch-async
+       '(ignore)
+       (lambda (_err _val)
+         (push 'entered calls)
+         (error "consumer boom")))
+      (should-error (funcall saved-cb '(:ok t)))
+      (should (equal calls '(entered))))))
+
+;;;; elisp_validate target_id async proxy forwarding
+
+(defun builder-mcp-test--make-http-response (status-line body)
+  "Create a temporary buffer containing HTTP STATUS-LINE and BODY."
+  (let ((buf (generate-new-buffer " *builder-mcp-http-mock*")))
+    (with-current-buffer buf
+      (insert status-line "\r\nContent-Type: application/json\r\n\r\n" body))
+    buf))
+
+(ert-deftest builder-mcp-test/elisp-validate-target-id-forwards-and-decodes ()
+  "`elisp_validate' with `:target_id' proxies asynchronously and decodes."
+  (let* ((tool (map-elt (mcpkit-service-tools (mcpkit-get-service 'builder))
+                        "elisp_validate"))
+         (handler (mcpkit-tool-handler tool))
+         (props (plist-get (mcpkit-tool-input-schema tool) :properties)))
+    (should (plist-member props :target_id))
+    (should (plist-member props :summary))
+    (should (plist-member props :min_severity))
+    (should (plist-member props :max_samples))
+    (should (plist-member props :max_findings))
+    (dolist (case
+             (list
+              (list :name "lisp-text"
+                    :body (mcpkit--serialize-response
+                           '(:jsonrpc "2.0" :id "1"
+                             :result (:content [(:type "text"
+                                                 :text "(:status \"ok\" :success t :root \"/tmp/demo/\" :strict t)")]
+                                      :isError :json-false))))
+              (list :name "json-text"
+                    :body (mcpkit--serialize-response
+                           '(:jsonrpc "2.0" :id "1"
+                             :result (:content [(:type "text"
+                                                 :text "{\"status\":\"ok\",\"success\":true,\"root\":\"/tmp/demo/\",\"strict\":true}")]
+                                      :isError :json-false))))
+              (list :name "structured"
+                    :body (mcpkit--serialize-response
+                           '(:jsonrpc "2.0" :id "1"
+                             :result (:structuredContent
+                                      (:status "ok" :success t :root "/tmp/demo/" :strict t)
+                                      :isError :json-false))))))
+      (let (captured-url captured-method captured-body captured-cb mock-buf calls)
+        (cl-letf (((symbol-function 'mcpkit-proxy--route-port)
+                   (lambda (id) (when (equal id "sprite-42") 49123)))
+                  ((symbol-function 'url-retrieve-synchronously)
+                   (lambda (&rest _) (error "must not call url-retrieve-synchronously")))
+                  ((symbol-function 'url-retrieve)
+                   (lambda (url cb &rest _)
+                     (setq captured-url url
+                           captured-method url-request-method
+                           captured-body (decode-coding-string url-request-data 'utf-8)
+                           captured-cb cb
+                           mock-buf (builder-mcp-test--make-http-response
+                                     "HTTP/1.1 200 OK" (plist-get case :body)))
+                     mock-buf)))
+          (funcall handler
+                   '(:target_id "sprite-42" :directory "/tmp/demo/"
+                     :summary t :min_severity "warning" :max_samples 2 :max_findings 5)
+                   (lambda (err res) (push (cons err res) calls)))
+          ;; Non-blocking: callback has not fired yet.
+          (should-not calls)
+          (should (equal captured-url "http://127.0.0.1:49123/mcp"))
+          (should (equal captured-method "POST"))
+          (let* ((rpc (json-parse-string captured-body
+                                         :object-type 'plist
+                                         :false-object :json-false
+                                         :null-object nil))
+                 (params (plist-get rpc :params))
+                 (fwd-args (plist-get params :arguments)))
+            (should (equal (plist-get rpc :method) "tools/call"))
+            (should (equal (plist-get params :name) "builder__elisp_validate"))
+            (should-not (plist-member fwd-args :target_id))
+            (should (equal (plist-get fwd-args :directory) "/tmp/demo/"))
+            (should (eq (plist-get fwd-args :summary) t))
+            (should (equal (plist-get fwd-args :min_severity) "warning"))
+            (should (= (plist-get fwd-args :max_samples) 2))
+            (should (= (plist-get fwd-args :max_findings) 5)))
+          (with-current-buffer mock-buf
+            (funcall captured-cb nil))
+          (should (= (length calls) 1))
+          (should-not (caar calls))
+          (should-not (buffer-live-p mock-buf))
+          (let ((res (cdar calls)))
+            (should (equal (plist-get res :status) "ok"))
+            (should (eq (plist-get res :success) t))
+            (should (equal (plist-get res :root) "/tmp/demo/"))))))))
+
+(ert-deftest builder-mcp-test/elisp-validate-target-id-errors-and-timeout ()
+  "`elisp_validate' handles missing routes, remote errors, and timeouts once."
+  (let* ((tool (map-elt (mcpkit-service-tools (mcpkit-get-service 'builder))
+                        "elisp_validate"))
+         (handler (mcpkit-tool-handler tool)))
+    ;; 1. Unavailable mcpkit-proxy lookup.
+    (let (calls)
+      (cl-letf (((symbol-function 'fboundp)
+                 (let ((orig (symbol-function 'fboundp)))
+                   (lambda (sym)
+                     (if (memq sym '(mcpkit-proxy--route-port mcpkit-proxy-list-routes))
+                         nil
+                       (funcall orig sym))))))
+        (funcall handler '(:target_id "sprite-x")
+                 (lambda (err res) (push (cons err res) calls)))
+        (should (= (length calls) 1))
+        (should (string-match-p "unavailable" (caar calls)))
+        (should-not (cdar calls))))
+    ;; 2. Unknown target_id.
+    (let (calls)
+      (cl-letf (((symbol-function 'mcpkit-proxy--route-port) (lambda (_) nil))
+                ((symbol-function 'mcpkit-proxy-list-routes) (lambda () nil)))
+        (funcall handler '(:target_id "no-such-sprite")
+                 (lambda (err res) (push (cons err res) calls)))
+        (should (= (length calls) 1))
+        (should (string-match-p "Unknown target_id: no-such-sprite" (caar calls)))))
+    ;; 3. Fallback to mcpkit-proxy-list-routes and JSON-RPC error response.
+    (let (captured-url captured-cb mock-buf calls)
+      (cl-letf (((symbol-function 'mcpkit-proxy--route-port) (lambda (_) nil))
+                ((symbol-function 'mcpkit-proxy-list-routes)
+                 (lambda () '((:target_id "sprite-list" :port 49124))))
+                ((symbol-function 'url-retrieve)
+                 (lambda (url cb &rest _)
+                   (setq captured-url url
+                         captured-cb cb
+                         mock-buf (builder-mcp-test--make-http-response
+                                   "HTTP/1.1 200 OK"
+                                   (mcpkit--serialize-response
+                                    '(:jsonrpc "2.0" :id "1"
+                                      :error (:code -32603 :message "remote boom")))))
+                   mock-buf)))
+        (funcall handler '(:target_id "sprite-list")
+                 (lambda (err res) (push (cons err res) calls)))
+        (should (equal captured-url "http://127.0.0.1:49124/mcp"))
+        (with-current-buffer mock-buf
+          (funcall captured-cb nil))
+        (should (= (length calls) 1))
+        (should (equal (caar calls) "remote boom"))
+        (should-not (buffer-live-p mock-buf))))
+    ;; 4. Timeout fires once, kills buffer, and ignores late callback.
+    (let ((builder-mcp-proxy-timeout 0.05)
+          captured-cb mock-buf calls)
+      (cl-letf (((symbol-function 'mcpkit-proxy--route-port) (lambda (_) 49125))
+                ((symbol-function 'url-retrieve)
+                 (lambda (_url cb &rest _)
+                   (setq captured-cb cb
+                         mock-buf (generate-new-buffer " *builder-mcp-timeout-mock*"))
+                   mock-buf)))
+        (funcall handler '(:target_id "sprite-slow")
+                 (lambda (err res) (push (cons err res) calls)))
+        (let ((deadline (+ (float-time) 2)))
+          (while (and (null calls) (< (float-time) deadline))
+            (accept-process-output nil 0.02)))
+        (should (= (length calls) 1))
+        (should (string-match-p "Timed out" (caar calls)))
+        (should-not (buffer-live-p mock-buf))
+        ;; Late callback must not invoke done again and must clean its buffer.
+        (let ((late-buf (generate-new-buffer " *builder-mcp-late-mock*")))
+          (with-current-buffer late-buf
+            (funcall captured-cb nil))
+          (should (= (length calls) 1))
+          (should-not (buffer-live-p late-buf)))))))
+
 (provide 'test-builder-mcp)
 ;;; test-builder-mcp.el ends here
