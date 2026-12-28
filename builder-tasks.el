@@ -751,7 +751,7 @@ Signals `user-error` if not in a Go module/project or if `go` or
 
 (defun builder--el-files-in-directory (directory)
   "Return a list of .el files in DIRECTORY, excluding byte-compiled .elc files."
-  (seq-filter (lambda (it) (string-equal (file-name-extension it) "el")) (f-entries directory #'file-regular-p)))
+  (seq-filter (lambda (it) (string-suffix-p ".el" it)) (f-entries directory #'file-regular-p)))
 
 (defun builder--elisp-batch-load-flags (project-root &optional include-builder-dir)
   "Return shell-quoted `-L' flags for batch Emacs Lisp commands in PROJECT-ROOT.

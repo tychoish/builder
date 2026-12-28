@@ -320,7 +320,7 @@ byte-compiled as ordinary sources."
                     (or (member (file-name-nondirectory it) skip)
                         (string-suffix-p "-pkg.el" it)
                         (string-suffix-p "-autoloads.el" it)))
-                  (seq-filter (lambda (it) (string-equal (file-name-extension it) "el"))
+                  (seq-filter (lambda (it) (string-suffix-p ".el" it))
                               entries)))))
 
 (defun builder-elisp-package--test-files (root)
@@ -334,7 +334,7 @@ byte-compiled as ordinary sources."
                   (lambda (dir)
                     (seq-filter
                      (lambda (it)
-                       (and (string-equal (file-name-extension it) "el")
+                       (and (string-suffix-p ".el" it)
                             (let ((name (file-name-nondirectory it)))
                               (or (string-prefix-p "test-" name)
                                   (string-suffix-p "-test.el" name)
@@ -1212,7 +1212,7 @@ the package feature."
     (unless (or main-file source-files)
       (when-let* ((scripts-dir (f-join root "scripts"))
                   (_ (file-directory-p scripts-dir)))
-        (setq source-files (seq-filter (lambda (it) (string-equal (file-name-extension it) "el"))
+        (setq source-files (seq-filter (lambda (it) (string-suffix-p ".el" it))
                                        (f-entries scripts-dir #'file-regular-p)))))
     (unless (or main-file source-files)
       (user-error "No Emacs Lisp package or source files found in %s" root))

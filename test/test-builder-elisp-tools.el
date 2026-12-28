@@ -1138,5 +1138,16 @@
         (should (= (length (plist-get (aref (plist-get pre-compact :style_summary) 0) :samples))
                    1))))))
 
+(ert-deftest test-builder-elisp/source-files-skip-backups ()
+  (let ((root (make-temp-file "builder-backups" t)))
+    (unwind-protect
+        (progn
+          (dolist (name '("pkg.el" "pkg.el~" "pkg.el.~1~"))
+            (write-region "(provide 'pkg)\n" nil (expand-file-name name root) nil 'silent))
+          (should (equal (mapcar #'file-name-nondirectory
+                                 (builder-elisp-package--source-files root))
+                         '("pkg.el"))))
+      (delete-directory root t))))
+
 (provide 'test-builder-elisp-tools)
 ;;; test-builder-elisp-tools.el ends here
