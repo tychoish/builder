@@ -748,9 +748,13 @@
               (should (equal (plist-get ack-bad :status) "completed"))
               (should (plist-member (plist-get ack-bad :result) :isError))
               (should-not (plist-get (plist-get ack-bad :result) :isError))
-              (let ((bad-text (plist-get (aref (plist-get (plist-get ack-bad :result) :content) 0)
-                                         :text)))
-                (should (string-match-p ":status \"failed\"" bad-text)))
+              (let* ((bad-text (plist-get (aref (plist-get (plist-get ack-bad :result) :content) 0)
+                                          :text))
+                     (bad-payload (json-parse-string bad-text
+                                                     :object-type 'plist
+                                                     :false-object :json-false
+                                                     :null-object nil)))
+                (should (equal (plist-get bad-payload :status) "failed")))
               (should (equal (plist-get ack-val :status) "completed"))
               (should (plist-member (plist-get ack-val :result) :isError))
               (should-not (plist-get (plist-get ack-val :result) :isError)))))))))
@@ -789,9 +793,13 @@
                                               :body)
                                    :result)))
               (should (equal (plist-get ack :status) "completed"))
-              (should (string-match-p ":status \"error\""
-                                      (plist-get (aref (plist-get (plist-get ack :result) :content) 0)
-                                                 :text)))))
+              (let* ((err-text (plist-get (aref (plist-get (plist-get ack :result) :content) 0)
+                                          :text))
+                     (err-payload (json-parse-string err-text
+                                                     :object-type 'plist
+                                                     :false-object :json-false
+                                                     :null-object nil)))
+                (should (equal (plist-get err-payload :status) "error")))))
           ;; 2. Cancel builder_run_tests kills owned child process
           (let* ((spawned nil)
                  (orig-async (symbol-function 'builder-emacs-conf--fast-batch-eval-async)))
