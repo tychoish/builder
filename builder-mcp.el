@@ -1,7 +1,7 @@
 ;;; builder-mcp.el --- Model Context Protocol service for builder -*- lexical-binding: t; -*-
 
-;; Author: sam kleinman <sam@tychoish.com>
-;; Maintainer: sam kleinman <sam@tychoish.com>
+;; Author: sam kleinman <garen@tychoish.com>
+;; Maintainer: sam kleinman <garen@tychoish.com>
 ;; Version: 0.1.0
 ;; Keywords: tools, compilation, convenience
 
@@ -36,6 +36,15 @@
 (defvar builder-elisp-check-use-cache)
 (declare-function builder-elisp-check-package "builder-elisp-check")
 (declare-function builder-elisp-check--ci-fail-on-warning-p "builder-elisp-check")
+(declare-function builder-elisp-lint-list-rules "builder-elisp-lint")
+(declare-function builder-elisp-lint-rule-id "builder-elisp-lint")
+(declare-function builder-elisp-lint-rule-scope "builder-elisp-lint")
+(declare-function builder-elisp-lint-rule-severity "builder-elisp-lint")
+(declare-function builder-elisp-lint-rule-category "builder-elisp-lint")
+(declare-function builder-elisp-lint-rule-enabled-p "builder-elisp-lint")
+(declare-function builder-elisp-lint-rule-fix "builder-elisp-lint")
+(declare-function builder-elisp-lint-rule-doc "builder-elisp-lint")
+(declare-function builder-elisp-lint-fix "builder-elisp-lint")
 (declare-function builder-scaffold-package "builder-scaffold")
 (declare-function builder-scaffold-ci "builder-scaffold")
 (declare-function builder-docs-validate "builder-docs")
@@ -88,6 +97,7 @@ handler.  Task cancellation cancels the child and suppresses DONE."
   "Build the `builder_byte_compile' payload for RESULT of compiling FILE.
 RESULT is either a transport error plist (:status \"error\" :error MSG)
 or a (SUCCESS . LOG) cons.  START-TIME is the `float-time' at start."
+  ;; builder-lint: ignore-next style-symbol-value -- plist key check
   (let* ((transport-error (and (eq (car-safe result) :status)
                                (plist-get result :error)))
          (ok (eq (car-safe result) t))
@@ -475,6 +485,7 @@ DEFAULT-SUMMARY sets the default for `:summary' when omitted."
          (min-sev (builder-mcp--resolve-min-severity args summary))
          (max-samples (plist-get args :max_samples))
          (max-findings (plist-get args :max_findings)))
+    ;; builder-lint: ignore-next style-symbol-value -- json wire format
     (unless (member min-sev '("error" "warning" "info"))
       (user-error "Invalid min_severity %S (expected error, warning, or info)"
                   min-sev))
@@ -700,6 +711,9 @@ DEFAULT-SUMMARY sets the default for `:summary' when omitted."
                                        :items (:type "string"
                                                :enum ["parens" "compile" "checkdoc" "package-lint" "relint" "static"])
                                        :description "Subset of checks to run (default all)")
+                               :rules (:type "array"
+                                       :items (:type "string")
+                                       :description "Subset of static lint rule IDs to run")
                                :cache (:type "boolean" :description "Reuse findings for unchanged files when isolated=false (default true)")
                                :isolated (:type "boolean" :description "Run in a fresh emacs subprocess (default true)")
                                :strict (:type "boolean" :description "Treat all byte-compile warnings including free-vars and docstrings-wide as errors (default false)")
@@ -716,6 +730,7 @@ DEFAULT-SUMMARY sets the default for `:summary' when omitted."
       (let* ((dir (builder-mcp--directory args))
              (files (builder-mcp--list (plist-get args :files)))
              (tools (seq-map #'intern (builder-mcp--list (plist-get args :tools))))
+             (rules (seq-map #'intern (builder-mcp--list (plist-get args :rules))))
              (strict (builder-mcp--flag args :strict nil))
              (opts (builder-mcp--check-options args nil))
              (summary (plist-get opts :summary))
@@ -729,6 +744,7 @@ DEFAULT-SUMMARY sets the default for `:summary' when omitted."
                        (builder-elisp-check-package ,dir
                                                     :files ',files
                                                     :tools ',tools
+                                                    :rules ',rules
                                                     :strict ,strict
                                                     :summary ,summary
                                                     :min-severity ,min-sev
@@ -740,12 +756,59 @@ DEFAULT-SUMMARY sets the default for `:summary' when omitted."
                      (builder-elisp-check-package dir
                                                   :files files
                                                   :tools tools
+                                                  :rules rules
                                                   :strict strict
                                                   :summary summary
                                                   :min-severity min-sev
                                                   :max-samples max-samples
                                                   :max-findings max-findings)))))
     (error (funcall done (error-message-string err) nil))))
+
+(mcpkit-register-tool 'elisp_lint_rules 'builder
+  :description "List registered declarative Elisp AST lint rules with scope, severity, category, autofix capability, and documentation."
+  :input-schema '(:type "object"
+                  :properties (:category (:type "string" :description "Optional category filter")
+                               :scope (:type "string" :description "Optional scope filter (file, form, defun, ast-node)"))
+                  :required [])
+  (require 'builder-elisp-lint)
+  (require 'builder-elisp-lint-rules)
+  (let* ((cat (when-let* ((c (plist-get args :category))) (intern c)))
+         (scope (when-let* ((s (plist-get args :scope))) (intern s)))
+         (rules (builder-elisp-lint-list-rules
+                 (lambda (r)
+                   (and (or (null cat) (eq (builder-elisp-lint-rule-category r) cat))
+                        (or (null scope) (eq (builder-elisp-lint-rule-scope r) scope)))))))
+    (vconcat
+     (seq-map (lambda (r)
+                (list :id (symbol-name (builder-elisp-lint-rule-id r))
+                      :scope (symbol-name (builder-elisp-lint-rule-scope r))
+                      :severity (symbol-name (builder-elisp-lint-rule-severity r))
+                      :category (symbol-name (builder-elisp-lint-rule-category r))
+                      :enabled (if (builder-elisp-lint-rule-enabled-p r) t :json-false)
+                      :fixable (if (builder-elisp-lint-rule-fix r) t :json-false)
+                      :doc (builder-elisp-lint-rule-doc r)))
+              rules))))
+
+(mcpkit-register-tool 'elisp_lint_fix 'builder
+  :description "Preview or apply safe deterministic autofixes for registered Elisp lint rules. Defaults to apply=false (dry run)."
+  :input-schema '(:type "object"
+                  :properties (:directory (:type "string" :description "Package or directory path (defaults to current)")
+                               :files (:type "array" :items (:type "string")
+                                       :description "Optional subset of files relative to directory")
+                               :rules (:type "array" :items (:type "string")
+                                       :description "Optional subset of lint rule IDs")
+                               :apply (:type "boolean" :description "Write edits to disk when true (default false, dry run)"))
+                  :required [])
+  (require 'builder-elisp-lint)
+  (require 'builder-elisp-lint-rules)
+  (let ((dir (builder-mcp--directory args))
+        (files (builder-mcp--list (plist-get args :files)))
+        (rules (builder-mcp--list (plist-get args :rules)))
+        (apply-p (builder-mcp--flag args :apply nil)))
+    (builder-elisp-lint-fix dir
+                            :files files
+                            :rules rules
+                            :dry-run (not apply-p))))
 
 (mcpkit-register-tool 'elisp_validate 'builder
   :description "Pre-commit CI validation gate for an Elisp package or Emacs config in one call: runs isolated async fresh --batch strict preflight (check-parens, byte-compile with free-vars/docstrings-wide matching CI fail-on-warning, and static checks separating CI-gating errors from advisory \"info\" complexity/style findings) plus isolated ERT tests. Defaults to summary=true and min_severity=\"warning\" so findings stay compact while rolling advisory style checks into style_summary; pass min_severity=\"info\" or summary=false for full findings. Pass target_id to proxy-forward asynchronously to a registered mcpkit-proxy daemon/sprite."
@@ -835,6 +898,7 @@ DEFAULT-SUMMARY sets the default for `:summary' when omitted."
   (let* ((dir (file-name-as-directory
                (expand-file-name (builder-mcp--directory args))))
          (action (or (plist-get args :action) "build")))
+    ;; builder-lint: ignore-next style-symbol-value -- json wire format
     (unless (member action '("build" "clean" "rebuild"))
       (user-error "Unknown action: %s" action))
     (builder-mcp--run-batch-async
@@ -842,8 +906,10 @@ DEFAULT-SUMMARY sets the default for `:summary' when omitted."
           (let ((default-directory ,dir)
                 (noninteractive nil)
                 artifact)
+            ;; builder-lint: ignore-next style-symbol-value -- json wire format
             (when (member ,action '("clean" "rebuild"))
               (builder-elisp-package-clean default-directory))
+            ;; builder-lint: ignore-next style-symbol-value -- json wire format
             (when (member ,action '("build" "rebuild"))
               (builder-elisp-package-build)
               (setq artifact

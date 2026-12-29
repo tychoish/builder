@@ -1,7 +1,7 @@
 ;;; builder-mode.el --- Global minor mode and compilation-mode integration -*- lexical-binding: t; -*-
 
-;; Author: sam kleinman <sam@tychoish.com>
-;; Maintainer: sam kleinman <sam@tychoish.com>
+;; Author: sam kleinman <garen@tychoish.com>
+;; Maintainer: sam kleinman <garen@tychoish.com>
 ;; Version: 0.1.0
 ;; Keywords: tools, compilation
 

@@ -1,0 +1,883 @@
+;;; builder-elisp-lint-rules.el --- Built-in AST lint rules -*- lexical-binding: t; -*-
+
+;; Author: sam kleinman <garen@tychoish.com>
+;; Maintainer: sam kleinman <garen@tychoish.com>
+;; Keywords: tools, lisp, convenience
+
+;; This file is not part of GNU Emacs.
+
+;;; Commentary:
+;;
+;; Built-in declarative lint rules registered into `builder-elisp-lint-rules'.
+;; Covers the static gating rules (`alias-order', `docstrings-wide') and the
+;; complexity/style AST rules migrated from `builder-elisp.el'.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'map)
+(require 'pcase)
+(require 'seq)
+(require 'subr-x)
+(require 'builder-elisp-lint)
+
+(defcustom builder-elisp-max-nesting-depth 4
+  "Maximum recommended control-flow nesting depth inside a function."
+  :type 'integer
+  :group 'builder-elisp-lint)
+
+(defcustom builder-elisp-max-boolean-depth 2
+  "Maximum recommended nesting depth of `and'/`or'/`not' in a guard."
+  :type 'integer
+  :group 'builder-elisp-lint)
+
+(defcustom builder-elisp-max-boolean-clauses 4
+  "Maximum recommended operand count in one `and'/`or' guard expression."
+  :type 'integer
+  :group 'builder-elisp-lint)
+
+(defcustom builder-elisp-max-cyclomatic-branches 12
+  "Maximum recommended decision branches in a single function."
+  :type 'integer
+  :group 'builder-elisp-lint)
+
+(defcustom builder-elisp-lint-complexity-severity 'warning
+  "Severity emitted by complexity and style lint checks.
+Set to `error' to fail `builder-elisp-check-package' on violations."
+  :type '(choice (const warning) (const error))
+  :group 'builder-elisp-lint)
+
+(defcustom builder-elisp-lint-email-replacements nil
+  "Alist mapping outdated author/maintainer emails to replacements.
+Each entry is (OLD-EMAIL . NEW-EMAIL).  Defaults to nil so public
+packages remain generic; configure per repo in `.builder-lint.eld'."
+  :type '(alist :key-type string :value-type string)
+  :group 'builder-elisp-lint)
+
+(defcustom builder-elisp-lint-nth-allowed-sources
+  '(org-heading-components syntax-ppss)
+  "Emacs stdlib functions whose fixed-tuple returns may use literal `nth'.
+Only functions lacking named accessors belong here."
+  :type '(repeat symbol)
+  :group 'builder-elisp-lint)
+
+(defcustom builder-elisp-lint-nth-ignore-tests t
+  "Non-nil means `style-positional-nth' skips test files."
+  :type 'boolean
+  :group 'builder-elisp-lint)
+
+(defconst builder-elisp-lint--control-flow-heads
+  '(if when unless cond pcase pcase-let pcase-let* when-let when-let*
+       if-let if-let* while dolist dotimes condition-case catch cl-case)
+  "Special forms and macros counted toward control-flow nesting depth.")
+
+(defconst builder-elisp-lint--transparent-root-heads
+  '(let let* with-current-buffer save-excursion save-restriction
+        unwind-protect progn)
+  "Outer wrapper forms exempt from root-level control-flow depth counting.")
+
+(defconst builder-elisp-lint--banned-cl-forms
+  '(cl-flet cl-labels cl-loop cl-some cl-every cl-find-if
+            cl-remove-if cl-remove-if-not cl-reduce)
+  "Disallowed `cl-lib' forms under repo Elisp style guidelines.")
+
+(defconst builder-elisp-lint--complexity-rule-ids
+  '(max-nesting-depth
+    cyclomatic-branches
+    boolean-complexity
+    complex-let-binding
+    style-if-without-else
+    style-deprecated-let
+    style-banned-cl
+    style-gethash
+    style-append-in-loop)
+  "Rule IDs governed by `builder-elisp-lint-complexity-severity'.")
+
+;;;; Shared AST metric helpers
+
+(defun builder-elisp-lint--code-node-p (ctx)
+  "Return non-nil when AST node CTX represents executable code."
+  (and (not (plist-get ctx :in-quote))
+       (not (plist-get ctx :in-pcase-pat))
+       (symbolp (plist-get ctx :head))))
+
+(defun builder-elisp-lint--list-max (items fn)
+  "Return the maximum integer returned by FN across proper/dotted ITEMS."
+  (let ((best 0)
+        (cur items))
+    (while (consp cur)
+      (setq best (max best (funcall fn (car cur))))
+      (setq cur (cdr cur)))
+    (if cur
+        (max best (funcall fn cur))
+      best)))
+
+(defun builder-elisp-lint--ast-max-depth (form &optional depth root-p)
+  "Return maximum control-flow nesting depth inside FORM.
+DEPTH is the enclosing control-flow level; ROOT-P exempts outer
+binding wrappers from adding depth."
+  (let ((d (or depth 0)))
+    (cond
+     ((or (not (consp form)) (eq (car form) 'quote))
+      d)
+     ((memq (car form) builder-elisp-lint--control-flow-heads)
+      (builder-elisp-lint--list-max
+       (cdr form)
+       (lambda (sub) (builder-elisp-lint--ast-max-depth sub (1+ d) nil))))
+     ((and root-p (memq (car form) builder-elisp-lint--transparent-root-heads))
+      (builder-elisp-lint--list-max
+       (cdr form)
+       (lambda (sub) (builder-elisp-lint--ast-max-depth sub d t))))
+     (t
+      (builder-elisp-lint--list-max
+       (cdr form)
+       (lambda (sub) (builder-elisp-lint--ast-max-depth sub d nil)))))))
+
+(defun builder-elisp-lint--ast-boolean-metrics (expr)
+  "Return (DEPTH . MAX-CLAUSES) for boolean expression EXPR."
+  (if (or (not (consp expr)) (eq (car expr) 'quote))
+      (cons 0 0)
+    (let ((head (car expr))
+          (tail (cdr expr)))
+      (if (memq head '(and or not))
+          (let ((sub-depth 0)
+                (max-clauses (if (memq head '(and or)) (safe-length tail) 0))
+                (cur tail))
+            (while (consp cur)
+              (pcase-let ((`(,cd . ,cc)
+                           (builder-elisp-lint--ast-boolean-metrics (car cur))))
+                (setq sub-depth (max sub-depth cd))
+                (setq max-clauses (max max-clauses cc)))
+              (setq cur (cdr cur)))
+            (cons (1+ sub-depth) max-clauses))
+        (cons 0 0)))))
+
+(defun builder-elisp-lint--ast-if-depth (form)
+  "Return maximum nested `if' depth inside FORM."
+  (cond
+   ((or (not (consp form)) (eq (car form) 'quote)) 0)
+   ((eq (car form) 'if)
+    (1+ (builder-elisp-lint--list-max
+         (cdr form) #'builder-elisp-lint--ast-if-depth)))
+   (t
+    (builder-elisp-lint--list-max
+     (cdr form) #'builder-elisp-lint--ast-if-depth))))
+
+(defun builder-elisp-lint--ast-has-complex-rhs-p (form)
+  "Return non-nil if binding initializer FORM contains branching or loops."
+  (when (and (consp form) (not (eq (car form) 'quote)))
+    (or (memq (car form) '(cond pcase while dolist seq-do))
+        (>= (builder-elisp-lint--ast-if-depth form) 2)
+        (let ((cur (cdr form))
+              (hit nil))
+          (while (and (consp cur) (not hit))
+            (setq hit (builder-elisp-lint--ast-has-complex-rhs-p (car cur)))
+            (setq cur (cdr cur)))
+          hit))))
+
+(defun builder-elisp-lint--ast-form-branches (head form)
+  "Count decision branches contributed directly by HEAD in FORM."
+  (pcase head
+    ((or 'if 'when 'unless 'while 'condition-case) 1)
+    ((or 'cond 'pcase 'cl-case)
+     (let ((n 0)
+           (arms (if (eq head 'cond) (cdr form) (cddr form))))
+       (when (listp arms)
+         (seq-do (lambda (arm)
+                   (when (and (consp arm) (not (memq (car arm) '(t _))))
+                     (setq n (1+ n))))
+                 arms))
+       n))
+    (_ 0)))
+
+(defun builder-elisp-lint--ast-branch-count (form)
+  "Count control-flow decision branches in FORM."
+  (if (or (not (consp form)) (eq (car form) 'quote))
+      0
+    (let ((head (car form))
+          (sub 0)
+          (cur (if (consp (car form)) form (cdr form))))
+      (while (consp cur)
+        (setq sub (+ sub (builder-elisp-lint--ast-branch-count (car cur))))
+        (setq cur (cdr cur)))
+      (+ (builder-elisp-lint--ast-form-branches head form) sub))))
+
+(defun builder-elisp-lint--check-guard (expr line sym)
+  "Return boolean-complexity finding if EXPR at LINE in SYM exceeds limits."
+  (pcase-let ((`(,bdepth . ,bclauses)
+               (builder-elisp-lint--ast-boolean-metrics expr)))
+    (when (or (> bdepth builder-elisp-max-boolean-depth)
+              (> bclauses builder-elisp-max-boolean-clauses))
+      (list (list :line line
+                  :message (format "Guard in `%s' has boolean depth %d and %d clauses (consider extracting a `-p' predicate)"
+                                   sym bdepth bclauses))))))
+
+(defun builder-elisp-lint--quoted-or-sym (form)
+  "Extract symbol from quoted FORM or plain symbol FORM."
+  (cond
+   ((and (consp form) (eq (car form) 'quote)) (cadr form))
+   ((symbolp form) form)
+   (t nil)))
+
+;;;; Static gating checks (reused by builder-elisp.el)
+
+(defun builder-elisp-lint--check-alias-order-buffer (buffer)
+  "Return alias-order findings for BUFFER."
+  (let (defcustoms findings)
+    (with-current-buffer buffer
+      (save-excursion
+        (goto-char (point-min))
+        (let ((form nil)
+              (line 0))
+          (while (progn
+                   (forward-comment most-positive-fixnum)
+                   (setq line (line-number-at-pos))
+                   (setq form (ignore-errors (read (current-buffer)))))
+            (pcase form
+              (`(defcustom ,sym . ,_)
+               (push sym defcustoms))
+              (`(defvaralias ,alias ,referent . ,_)
+               (let ((ref-sym (builder-elisp-lint--quoted-or-sym referent))
+                     (alias-sym (builder-elisp-lint--quoted-or-sym alias)))
+                 (when (and ref-sym (memq ref-sym defcustoms))
+                   (push (list :line line
+                               :message (format "Alias `%s' should be declared before referent defcustom `%s'"
+                                                alias-sym ref-sym))
+                         findings)))))))))
+    (nreverse findings)))
+
+(defun builder-elisp-lint--check-docstrings-buffer (buffer &optional max-col)
+  "Return docstrings-wide findings for BUFFER with line limit MAX-COL."
+  (let ((limit (or max-col 80))
+        findings)
+    (with-current-buffer buffer
+      (save-excursion
+        (goto-char (point-min))
+        (let ((form nil)
+              (line 0))
+          (while (progn
+                   (forward-comment most-positive-fixnum)
+                   (setq line (line-number-at-pos))
+                   (setq form (ignore-errors (read (current-buffer)))))
+            (pcase form
+              (`(,(and type (or 'defcustom 'defvar 'defun 'defmacro
+                                'cl-defun 'cl-defmacro))
+                 ,sym . ,_)
+               (let ((doc (car-safe (cdddr form))))
+                 (when (stringp doc)
+                   (seq-do-indexed
+                    (lambda (doc-line idx)
+                      (when (> (length doc-line) limit)
+                        (push (list :line line
+                                    :message
+                                    (if (zerop idx)
+                                        (format "Docstring first line for `%s' exceeds %d characters (%d chars)"
+                                                sym limit (length doc-line))
+                                      (format "%s `%s' docstring line %d exceeds %d characters (%d chars)"
+                                              (capitalize (symbol-name type))
+                                              sym (1+ idx) limit
+                                              (length doc-line))))
+                              findings)))
+                    (split-string doc "\n"))))))))))
+    (nreverse findings)))
+
+;;;; Rule definitions: static gating rules
+
+(builder-elisp-define-rule
+ 'alias-order
+ :scope 'file
+ :severity 'error
+ :category 'correctness
+ :doc "Ensure `defvaralias' declarations precede their `defcustom' referents."
+ :check (lambda (ctx)
+          (builder-elisp-lint--check-alias-order-buffer
+           (plist-get ctx :buffer)))
+ :examples (list :bad '("(defcustom foo-new 1 \"Doc.\")\n(defvaralias 'foo-old 'foo-new)")
+                 :good '("(defvaralias 'foo-old 'foo-new)\n(defcustom foo-new 1 \"Doc.\")")))
+
+(builder-elisp-define-rule
+ 'docstrings-wide
+ :scope 'file
+ :severity 'error
+ :category 'style
+ :doc "Ensure every line of every docstring fits within 80 columns."
+ :check (lambda (ctx)
+          (builder-elisp-lint--check-docstrings-buffer
+           (plist-get ctx :buffer)))
+ :examples (list :bad (list (format "(defun f ()\n  \"%s\"\n  1)" (make-string 85 ?x)))
+                 :good '("(defun f ()\n  \"Short docstring.\"\n  1)")))
+
+;;;; Rule definitions: complexity rules
+
+(builder-elisp-define-rule
+ 'max-nesting-depth
+ :scope 'defun
+ :severity 'info
+ :category 'complexity
+ :doc "Flag functions whose control-flow nesting exceeds the configured limit."
+ :check (lambda (ctx)
+          (let ((depth (builder-elisp-lint--ast-max-depth
+                        (cons 'progn (plist-get ctx :body)) 0 t)))
+            (when (> depth builder-elisp-max-nesting-depth)
+              (list (list :line (plist-get ctx :line)
+                          :message (format "Function `%s' has control-flow nesting depth %d (limit %d)"
+                                           (plist-get ctx :sym)
+                                           depth
+                                           builder-elisp-max-nesting-depth))))))
+ :examples (list :bad '("(defun f (a b c d e)\n  (when a (when b (when c (when d (when e 1))))))")
+                 :good '("(defun f (a b)\n  (let ((x a))\n    (when x (when b 1))))")))
+
+(builder-elisp-define-rule
+ 'cyclomatic-branches
+ :scope 'defun
+ :severity 'info
+ :category 'complexity
+ :doc "Flag functions exceeding the configured decision-branch limit."
+ :check (lambda (ctx)
+          (let ((branches (builder-elisp-lint--ast-branch-count
+                           (cons 'progn (plist-get ctx :body)))))
+            (when (> branches builder-elisp-max-cyclomatic-branches)
+              (list (list :line (plist-get ctx :line)
+                          :message (format "Function `%s' has %d decision branches (limit %d)"
+                                           (plist-get ctx :sym)
+                                           branches
+                                           builder-elisp-max-cyclomatic-branches))))))
+ :examples (list :bad '("(defun f (x)\n  (cond ((= x 1) 1) ((= x 2) 2) ((= x 3) 3) ((= x 4) 4)\n        ((= x 5) 5) ((= x 6) 6) ((= x 7) 7) ((= x 8) 8)\n        ((= x 9) 9) ((= x 10) 10) ((= x 11) 11) ((= x 12) 12)\n        ((= x 13) 13)))")
+                 :good '("(defun f (x)\n  (if x 1 2))")))
+
+;;;; Rule definitions: migrated AST style rules
+
+(builder-elisp-define-rule
+ 'boolean-complexity
+ :scope 'ast-node
+ :severity 'info
+ :category 'complexity
+ :doc "Flag deeply nested or over-long boolean guard expressions."
+ :check (lambda (ctx)
+          (when (and (builder-elisp-lint--code-node-p ctx)
+                     (plist-get ctx :sym))
+            (let ((head (plist-get ctx :head))
+                  (tail (cdr (plist-get ctx :form)))
+                  (line (plist-get ctx :line))
+                  (sym (plist-get ctx :sym)))
+              (cond
+               ((and (memq head '(if when unless while)) (consp tail))
+                (builder-elisp-lint--check-guard (car tail) line sym))
+               ((eq head 'cond)
+                (seq-mapcat (lambda (arm)
+                              (when (consp arm)
+                                (builder-elisp-lint--check-guard
+                                 (car arm) line sym)))
+                            tail))))))
+ :examples (list :bad '("(defun f (a b c d e)\n  (when (and a b c d e) t))")
+                 :good '("(defun f (a b)\n  (when (and a b) t))")))
+
+(builder-elisp-define-rule
+ 'complex-let-binding
+ :scope 'ast-node
+ :severity 'info
+ :category 'complexity
+ :doc "Flag `let'-style bindings whose initializer embeds branches or loops."
+ :check (lambda (ctx)
+          (when (and (builder-elisp-lint--code-node-p ctx)
+                     (plist-get ctx :sym)
+                     (memq (plist-get ctx :head)
+                           '(let let* when-let* if-let* pcase-let*)))
+            (let ((bindings (car-safe (cdr (plist-get ctx :form))))
+                  (line (plist-get ctx :line))
+                  (sym (plist-get ctx :sym))
+                  out)
+              (when (listp bindings)
+                (seq-do (lambda (entry)
+                          (when (and (consp entry)
+                                     (consp (cdr entry))
+                                     (symbolp (car entry))
+                                     (builder-elisp-lint--ast-has-complex-rhs-p
+                                      (cadr entry)))
+                            (push (list :line line
+                                        :message (format "Binding `%s' in `%s' embeds multi-branch logic or loops; extract a helper"
+                                                         (car entry) sym))
+                                  out)))
+                        bindings))
+              (nreverse out))))
+ :examples (list :bad '("(defun f (a b)\n  (let ((x (cond (a 1) (b 2)))) x))")
+                 :good '("(defun f (a)\n  (let ((x (1+ a))) x))")))
+
+(builder-elisp-define-rule
+ 'style-if-without-else
+ :scope 'ast-node
+ :severity 'info
+ :category 'style
+ :doc "Flag single-branch `if' forms that should use `when' or `unless'."
+ :check (lambda (ctx)
+          (when (and (builder-elisp-lint--code-node-p ctx)
+                     (eq (plist-get ctx :head) 'if)
+                     (= (safe-length (cdr (plist-get ctx :form))) 2))
+            (list (list :line (plist-get ctx :line)
+                        :message (format "`%s' uses single-branch `if'; use `when' or `unless'"
+                                         (or (plist-get ctx :sym) "form"))))))
+ :examples (list :bad '("(defun f (x) (if x (message \"hi\")))")
+                 :good '("(defun f (x) (when x (message \"hi\")))")))
+
+(builder-elisp-define-rule
+ 'style-deprecated-let
+ :scope 'ast-node
+ :severity 'info
+ :category 'style
+ :doc "Flag deprecated `when-let' and `if-let' forms lacking `*'."
+ :check (lambda (ctx)
+          (when (and (builder-elisp-lint--code-node-p ctx)
+                     (memq (plist-get ctx :head) '(when-let if-let)))
+            (let ((head (plist-get ctx :head)))
+              (list (list :line (plist-get ctx :line)
+                          :message (format "`%s' uses deprecated `%s'; use `%s*'"
+                                           (or (plist-get ctx :sym) "form")
+                                           head head))))))
+ :examples (list :bad '("(defun f (x) (when-let ((v x)) v))")
+                 :good '("(defun f (x) (when-let* ((v x)) v))")))
+
+(builder-elisp-define-rule
+ 'style-banned-cl
+ :scope 'ast-node
+ :severity 'info
+ :category 'style
+ :doc "Flag disallowed `cl-lib' iteration and local-function forms."
+ :check (lambda (ctx)
+          (when (and (builder-elisp-lint--code-node-p ctx)
+                     (memq (plist-get ctx :head)
+                           builder-elisp-lint--banned-cl-forms))
+            (let ((head (plist-get ctx :head)))
+              (list (list :line (plist-get ctx :line)
+                          :message (format "`%s' uses disallowed `%s'; prefer `seq' or named functions"
+                                           (or (plist-get ctx :sym) "form")
+                                           head))))))
+ :examples (list :bad '("(defun f (xs) (cl-remove-if #'null xs))")
+                 :good '("(defun f (xs) (seq-remove #'null xs))")))
+
+(builder-elisp-define-rule
+ 'style-gethash
+ :scope 'ast-node
+ :severity 'info
+ :category 'style
+ :doc "Flag direct `gethash'/`puthash' calls; prefer `map-elt'."
+ :check (lambda (ctx)
+          (when (and (builder-elisp-lint--code-node-p ctx)
+                     (memq (plist-get ctx :head) '(gethash puthash)))
+            (let ((head (plist-get ctx :head)))
+              (list (list :line (plist-get ctx :line)
+                          :message (format "`%s' uses `%s'; use `map-elt'"
+                                           (or (plist-get ctx :sym) "form")
+                                           head))))))
+ :examples (list :bad '("(defun f (k tbl) (gethash k tbl))")
+                 :good '("(defun f (k tbl) (map-elt tbl k))")))
+
+(builder-elisp-define-rule
+ 'style-append-in-loop
+ :scope 'ast-node
+ :severity 'info
+ :category 'style
+ :doc "Flag quadratic `(setq var (append var ...))' accumulation in `while'."
+ :check (lambda (ctx)
+          (when (and (builder-elisp-lint--code-node-p ctx)
+                     (plist-get ctx :in-while))
+            (pcase (plist-get ctx :form)
+              (`(setq ,var (append ,target . ,_))
+               (when (and (symbolp var) (eq var target))
+                 (list (list :line (plist-get ctx :line)
+                             :message (format "`%s' accumulates via `append' in `while'; use `push'+`nreverse' or `seq-mapcat'"
+                                              (or (plist-get ctx :sym) "form")))))))))
+ :examples (list :bad '("(defun f (xs) (while xs (setq xs (append xs nil))))")
+                 :good '("(defun f (xs) (seq-mapcat #'list xs))")))
+
+;;;; Rule: header-attribution-email
+
+(defun builder-elisp-lint--header-email-matches (buffer config)
+  "Return outdated email matches in leading header lines of BUFFER.
+Only scans `;;' `Author:' and `Maintainer:' headers (and RFC-style
+folded continuation lines) before `;;; Commentary:' or `;;; Code:'.
+Each match is a plist with `:line', `:start', `:end', `:old', and `:new'."
+  (let ((replacements (plist-get config :email-replacements))
+        matches)
+    (when replacements
+      (with-current-buffer buffer
+        (save-excursion
+          (goto-char (point-min))
+          (let ((in-header nil)
+                (done nil))
+            (while (and (not done) (not (eobp)))
+              (let* ((bol (line-beginning-position))
+                     (eol (line-end-position))
+                     (line-text (buffer-substring-no-properties bol eol))
+                     (line-num (line-number-at-pos bol)))
+                (cond
+                 ((string-match-p "^;;;+[[:space:]]*\\(Commentary\\|Code\\):" line-text)
+                  (setq done t))
+                 ((string-match-p "^;;; " line-text)
+                  (setq in-header nil))
+                 ((string-match-p "^;;[[:space:]]+\\(Author\\|Maintainer\\):" line-text)
+                  (setq in-header t))
+                 ((and in-header (string-match-p "^;;[[:space:]]\\{2,\\}[^[:space:]]" line-text))
+                  nil)
+                 ((string-match-p "^;;" line-text)
+                  (setq in-header nil))
+                 ((string-match-p "^[[:space:]]*$" line-text)
+                  (setq in-header nil))
+                 (t
+                  (setq done t)))
+                (when (and (not done) in-header)
+                  (let ((search-start bol))
+                    (while (re-search-forward "<\\([^>\n]+\\)>" eol t)
+                      (let* ((email (match-string-no-properties 1))
+                             (mstart (match-beginning 1))
+                             (mend (match-end 1))
+                             (replacement (map-elt replacements email)))
+                        (when replacement
+                          (push (list :line line-num
+                                      :start mstart
+                                      :end mend
+                                      :old email
+                                      :new replacement)
+                                matches)))
+                      (setq search-start (point)))
+                    (ignore search-start)))
+                (forward-line 1)))))))
+    (nreverse matches)))
+
+(builder-elisp-define-rule
+ 'header-attribution-email
+ :scope 'file
+ :severity 'info
+ :category 'attribution
+ :doc "Flag configured outdated emails in leading Author/Maintainer headers."
+ :check (lambda (ctx)
+          (seq-map
+           (lambda (m)
+             (list :line (plist-get m :line)
+                   :message (format "Header uses outdated email <%s>; replace with <%s>"
+                                    (plist-get m :old)
+                                    (plist-get m :new))))
+           (builder-elisp-lint--header-email-matches
+            (plist-get ctx :buffer) (plist-get ctx :config))))
+ :fix (lambda (ctx)
+        (seq-map
+         (lambda (m)
+           (list :start (plist-get m :start)
+                 :end (plist-get m :end)
+                 :line (plist-get m :line)
+                 :replacement (plist-get m :new)
+                 :description (format "Replace <%s> with <%s>"
+                                      (plist-get m :old)
+                                      (plist-get m :new))))
+         (builder-elisp-lint--header-email-matches
+          (plist-get ctx :buffer) (plist-get ctx :config))))
+ :examples
+ (list :config '(:email-replacements (("old@example.com" . "new@example.com")))
+       :bad '(";;; demo.el --- Demo -*- lexical-binding: t; -*-\n;; Author: Ada <old@example.com>\n;;; Code:\n(provide 'demo)\n")
+       :good '(";;; demo.el --- Demo -*- lexical-binding: t; -*-\n;; Author: Ada <new@example.com>\n;;; Commentary:\n;; Historical note: old@example.com\n;;; Code:\n(defvar demo-note \"<old@example.com>\")\n")))
+
+;;;; Rule: style-keyword-key and style-symbol-value
+
+(defconst builder-elisp-lint--plist-key-fns
+  '(plist-get plist-put plist-member lax-plist-get lax-plist-put)
+  "Plist functions whose key argument should be a keyword.")
+
+(defconst builder-elisp-lint--bool-optional-names
+  '(dry-run force strict quiet isolated verbose apply-p)
+  "Optional parameter names treated as boolean flags by `style-keyword-key'.")
+
+(defconst builder-elisp-lint--json-sentinels
+  '(:json-false :null :json-null)
+  "Keyword sentinels reserved for JSON serialization boundaries.")
+
+(defun builder-elisp-lint--bool-param-name-p (param)
+  "Return non-nil when lambda parameter PARAM names a boolean flag."
+  (let ((sym (if (consp param) (car param) param)))
+    (and (symbolp sym)
+         (or (memq sym builder-elisp-lint--bool-optional-names)
+             (string-suffix-p "-p" (symbol-name sym))))))
+
+(defun builder-elisp-lint--extract-optional-params (args)
+  "Return the `&optional' parameter list from lambda list ARGS."
+  (let ((in-opt nil)
+        (out nil))
+    (when (listp args)
+      (seq-do (lambda (item)
+                (cond
+                 ((eq item '&optional) (setq in-opt t))
+                 ((and (symbolp item)
+                       (string-prefix-p "&" (symbol-name item)))
+                  (setq in-opt nil))
+                 (in-opt (push item out))))
+              args))
+    (nreverse out)))
+
+(defun builder-elisp-lint--non-keyword-quoted-p (expr)
+  "Return quoted symbol if EXPR is a non-keyword, non-boolean quoted symbol."
+  (pcase expr
+    (`(quote ,sym)
+     (when (and (symbolp sym)
+                (not (keywordp sym))
+                (not (memq sym '(nil t))))
+       sym))))
+
+(defun builder-elisp-lint--check-optional-signature (form line)
+  "Return advisory finding if FORM's `&optional' list should use `&key'."
+  (when-let* ((info (builder-elisp-lint-defun-info form)))
+    (let* ((sym (car info))
+           (opts (builder-elisp-lint--extract-optional-params (cadr info)))
+           (count (length opts))
+           (tail2 (and (>= count 2) (last opts 2)))
+           (bool-tail-p (and tail2
+                             (seq-every-p #'builder-elisp-lint--bool-param-name-p
+                                          tail2))))
+      (when (or (>= count 3) bool-tail-p)
+        (list (list :line line
+                    :message (format "`%s' has %d `&optional' parameters; consider `cl-defun' with `&key'"
+                                     sym count)))))))
+
+(builder-elisp-define-rule
+ 'style-keyword-key
+ :scope 'ast-node
+ :severity 'info
+ :category 'api
+ :doc "Prefer :keyword plist keys and `&key' over flag-heavy `&optional'."
+ :check (lambda (ctx)
+          (when (builder-elisp-lint--code-node-p ctx)
+            (let ((head (plist-get ctx :head))
+                  (form (plist-get ctx :form))
+                  (line (plist-get ctx :line)))
+              (cond
+               ((memq head builder-elisp-lint--plist-key-fns)
+                (when-let* ((key (builder-elisp-lint--non-keyword-quoted-p
+                                  (car-safe (cddr form)))))
+                  (list (list :line line
+                              :message (format "`%s' uses quoted symbol '%s as plist key; use :%s"
+                                               head key key)))))
+               ((memq head '(defun cl-defun defmacro cl-defmacro))
+                (builder-elisp-lint--check-optional-signature form line))))))
+ :examples (list :bad '("(defun f (opts) (plist-get opts 'strict))")
+                 :good '("(defun f (opts) (plist-get opts :strict))"
+                         "(defun f (tbl) (gethash 'k tbl))"
+                         "(defun f (s) (get s 'prop))")))
+
+(defun builder-elisp-lint--non-sentinel-keyword-p (x)
+  "Return non-nil when X is a keyword other than a JSON sentinel."
+  (and (keywordp x)
+       (not (memq x builder-elisp-lint--json-sentinels))))
+
+(defun builder-elisp-lint--wire-context-p (ctx)
+  "Return non-nil when AST context CTX appears inside a JSON/schema boundary."
+  (let* ((body (plist-get ctx :defun-body))
+         (text (and body (prin1-to-string body))))
+    (and text
+         (string-match-p
+          "\\(json-serialize\\|json-encode\\|json-parse-string\\|:input-schema\\)"
+          text))))
+
+(defun builder-elisp-lint--check-list-keyword-values (args line)
+  "Flag keyword literals appearing in value positions of `(list :k v ...)'."
+  (let ((cur args)
+        (out nil))
+    (while (and (consp cur) (consp (cdr cur)) (keywordp (car cur)))
+      (let ((k (car cur))
+            (v (cadr cur)))
+        (when (builder-elisp-lint--non-sentinel-keyword-p v)
+          (push (list :line line
+                      :message (format "Plist key %s uses keyword value %s; prefer '%s"
+                                       k v (substring (symbol-name v) 1)))
+                out)))
+      (setq cur (cddr cur)))
+    (nreverse out)))
+
+(defun builder-elisp-lint--check-defcustom-type-keywords (form line)
+  "Flag non-sentinel keyword literals inside `defcustom' `:type' choices."
+  (let ((type-spec (plist-get (cddddr form) :type))
+        (out nil))
+    (pcase type-spec
+      (`(quote (choice . ,alts))
+       (seq-do (lambda (alt)
+                 (when (and (consp alt) (eq (car alt) 'const))
+                   (let ((val (car-safe (last alt))))
+                     (when (builder-elisp-lint--non-sentinel-keyword-p val)
+                       (push (list :line line
+                                   :message (format "`defcustom' choice uses keyword value %s; prefer '%s"
+                                                    val (substring (symbol-name val) 1)))
+                             out)))))
+               alts)))
+    (nreverse out)))
+
+(defun builder-elisp-lint--check-symbol-value-node (ctx)
+  "Inspect AST node CTX for keyword or magic-string enum values."
+  (let ((head (plist-get ctx :head))
+        (form (plist-get ctx :form))
+        (line (plist-get ctx :line)))
+    (pcase head
+      ((or 'eq 'eql)
+       (let ((kw (seq-find #'builder-elisp-lint--non-sentinel-keyword-p
+                           (cdr form))))
+         (when kw
+           (list (list :line line
+                       :message (format "`%s' compares against keyword %s; prefer '%s"
+                                        head kw (substring (symbol-name kw) 1)))))))
+      ('memq
+       (pcase (car-safe (cddr form))
+         (`(quote ,items)
+          (when (listp items)
+            (when-let* ((kw (seq-find #'builder-elisp-lint--non-sentinel-keyword-p
+                                      items)))
+              (list (list :line line
+                          :message (format "`memq' checks keyword literal %s; prefer quoted symbols"
+                                           kw))))))))
+      ('member
+       (unless (or (builder-elisp-lint--wire-context-p ctx)
+                   (eq (car-safe (cadr form)) 'file-name-extension))
+         (pcase (car-safe (cddr form))
+           (`(quote ,items)
+            (when (and (listp items)
+                       (>= (length items) 2)
+                       (seq-every-p #'stringp items))
+              (list (list :line line
+                          :message "`member' checks literal string enum; consider symbols outside wire boundaries")))))))
+      ('pcase
+       (let (out)
+         (seq-do (lambda (arm)
+                   (when (and (consp arm)
+                              (builder-elisp-lint--non-sentinel-keyword-p
+                               (car arm)))
+                     (push (list :line line
+                                 :message (format "`pcase' matches keyword value %s; prefer '%s"
+                                                  (car arm)
+                                                  (substring (symbol-name (car arm)) 1)))
+                           out)))
+                 (cddr form))
+         (nreverse out)))
+      ('list
+       (builder-elisp-lint--check-list-keyword-values (cdr form) line))
+      ('defcustom
+       (builder-elisp-lint--check-defcustom-type-keywords form line)))))
+
+(builder-elisp-define-rule
+ 'style-symbol-value
+ :scope 'ast-node
+ :severity 'info
+ :category 'api
+ :doc "Prefer 'symbol over :keyword or string literals for enum values."
+ :check (lambda (ctx)
+          (when (builder-elisp-lint--code-node-p ctx)
+            (builder-elisp-lint--check-symbol-value-node ctx)))
+ :examples (list :bad '("(defun f (s) (eq s :ready))")
+                 :good '("(defun f (s) (eq s 'ready))"
+                         "(defun f () (list :status 'ready))"
+                         "(defun f (v) (eq v :json-false))"
+                         "(defun f (x) (pcase x (`(:k ,v) v)))")))
+
+;;;; Rule: style-positional-nth
+
+(defun builder-elisp-lint--count-var-nth (form var)
+  "Count literal `(nth N VAR)' calls inside FORM."
+  (cond
+   ((or (not (consp form)) (eq (car form) 'quote)) 0)
+   ((pcase form
+      (`(nth ,n ,target)
+       (and (integerp n) (>= n 0) (eq target var))))
+    1)
+   (t
+    (let ((count 0)
+          (cur form))
+      (while (consp cur)
+        (setq count (+ count (builder-elisp-lint--count-var-nth (car cur) var)))
+        (setq cur (cdr cur)))
+      count))))
+
+(defun builder-elisp-lint--nth-target-allowed-p (expr allowed)
+  "Return non-nil when EXPR directly calls a source in ALLOWED."
+  (and (consp expr)
+       (symbolp (car expr))
+       (memq (car expr) allowed)))
+
+(defun builder-elisp-lint--nth-match-info (ctx)
+  "Return plist for a flagged `style-positional-nth' node CTX, or nil."
+  (when (and (builder-elisp-lint--code-node-p ctx)
+             (eq (plist-get ctx :head) 'nth)
+             (not (plist-get ctx :in-setf)))
+    (let* ((cfg (plist-get ctx :config))
+           (skip-tests (if (plist-member cfg :nth-ignore-tests)
+                           (plist-get cfg :nth-ignore-tests)
+                         t))
+           (allowed (plist-get cfg :nth-allowed-sources)))
+      (unless (and skip-tests (plist-get ctx :test-file-p))
+        (pcase (plist-get ctx :form)
+          (`(nth ,n ,expr)
+           (when (and (integerp n)
+                      (>= n 0)
+                      (not (builder-elisp-lint--nth-target-allowed-p expr allowed)))
+             (let* ((body (plist-get ctx :defun-body))
+                    (grouped (and (symbolp expr)
+                                  body
+                                  (>= (builder-elisp-lint--count-var-nth
+                                       (cons 'progn body) expr)
+                                      2))))
+               (list :n n
+                     :expr expr
+                     :grouped grouped
+                     :line (plist-get ctx :line)
+                     :start (plist-get ctx :form-start)
+                     :end (plist-get ctx :form-end))))))))))
+
+(defun builder-elisp-lint--nth-fix (ctx)
+  "Return safe autofix edit for isolated `(nth 0 x)' or `(nth 1 x)' in CTX."
+  (when-let* ((info (builder-elisp-lint--nth-match-info ctx))
+              (n (plist-get info :n))
+              (start (plist-get info :start))
+              (end (plist-get info :end))
+              (_ (and (not (plist-get info :grouped))
+                      (memq n '(0 1)))))
+    (let* ((buf (plist-get ctx :buffer))
+           (spans (with-current-buffer buf
+                    (builder-elisp-lint--list-child-spans start)))
+           (expr-span (pcase spans
+                        (`(,_ ,_ ,expr-s) expr-s)))
+           (accessor (if (= n 0) "car" "cadr")))
+      (when expr-span
+        (let ((expr-text (with-current-buffer buf
+                           (buffer-substring-no-properties
+                            (car expr-span) (cdr expr-span)))))
+          (list :start start
+                :end end
+                :line (plist-get info :line)
+                :replacement (format "(%s %s)" accessor expr-text)
+                :description (format "Rewrite (nth %d ...) to (%s ...)"
+                                     n accessor)))))))
+
+(builder-elisp-define-rule
+ 'style-positional-nth
+ :scope 'ast-node
+ :severity 'info
+ :category 'style
+ :doc "Flag literal positional `nth' calls; prefer `pcase-let' or accessors."
+ :check (lambda (ctx)
+          (when-let* ((info (builder-elisp-lint--nth-match-info ctx)))
+            (let ((n (plist-get info :n))
+                  (expr (plist-get info :expr))
+                  (grouped (plist-get info :grouped)))
+              (list (list :line (plist-get info :line)
+                          :message
+                          (cond
+                           (grouped
+                            (format "Literal `(nth %d %S)' is part of multiple positional lookups on `%S'; prefer `pcase-let' destructuring or a `cl-defstruct'/plist"
+                                    n expr expr))
+                           ((= n 0)
+                            "Literal `(nth 0 ...)' should use `car' or `pcase-let'")
+                           ((= n 1)
+                            "Literal `(nth 1 ...)' should use `cadr' or `pcase-let'")
+                           (t
+                            (format "Literal `(nth %d ...)' should use `pcase-let' destructuring or a `cl-defstruct'/plist"
+                                    n))))))))
+ :fix #'builder-elisp-lint--nth-fix
+ :examples (list :bad '("(defun f (xs) (nth 2 xs))")
+                 :good '("(defun f (i xs) (nth i xs))"
+                         "(defun f (xs) (setf (nth 0 xs) 1))"
+                         "(defun f () (nth 1 (org-heading-components)))")))
+
+(provide 'builder-elisp-lint-rules)
+;;; builder-elisp-lint-rules.el ends here

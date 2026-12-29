@@ -1052,6 +1052,19 @@
                                  (equal (plist-get f :rule) "test-helper-load-path")))
                           findings))))))
 
+(ert-deftest builder-test/check-package-filters-static-rules ()
+  "`builder-elisp-check-package' honors `:rules' and preserves rule IDs."
+  (builder-tools-test--with-dir tmp
+    (builder-tools-test--package
+     tmp "demo"
+     "(defun demo-mix (k tbl xs)\n  \"Mixed style.\"\n  (when-let ((v (gethash k tbl)))\n    (if v (while xs (setq xs (append xs nil))))))")
+    (let* ((builder-elisp-check-use-cache nil)
+           (res (builder-elisp-check-package
+                 tmp :tools '(static) :rules '(style-gethash)))
+           (findings (builder-tools-test--tools res "static"))
+           (rules (seq-map (lambda (f) (plist-get f :rule)) findings)))
+      (should (equal rules '("style-gethash"))))))
+
 (ert-deftest builder-test/check-package-summary-min-severity-and-samples ()
   "`:summary', `:min-severity', and `:max-samples' shape compact output."
   (builder-tools-test--with-dir tmp

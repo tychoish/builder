@@ -1,7 +1,7 @@
 ;;; builder-docs.el --- Validate and generate Elisp package documentation -*- lexical-binding: t; -*-
 
-;; Author: sam kleinman <sam@tychoish.com>
-;; Maintainer: sam kleinman <sam@tychoish.com>
+;; Author: sam kleinman <garen@tychoish.com>
+;; Maintainer: sam kleinman <garen@tychoish.com>
 ;; Keywords: tools, lisp, docs
 
 ;; This file is not part of GNU Emacs.

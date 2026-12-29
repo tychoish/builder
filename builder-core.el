@@ -1,7 +1,7 @@
 ;;; builder-core.el --- Core candidate registry and compilation driver -*- lexical-binding: t; -*-
 
-;; Author: sam kleinman <sam@tychoish.com>
-;; Maintainer: sam kleinman <sam@tychoish.com>
+;; Author: sam kleinman <garen@tychoish.com>
+;; Maintainer: sam kleinman <garen@tychoish.com>
 ;; Version: 0.1.0
 ;; Keywords: tools, compilation
 
@@ -699,12 +699,15 @@ referencing a function that was renamed or removed -- without
 restarting Emacs."
   (interactive)
   (let* ((options (builder--after-load-alist-options))
-         (table (seq-map (lambda (e) (cons (car e) (nth 2 e))) options))
+         (table (seq-map (lambda (e)
+                           (pcase-let ((`(,label ,_key ,ann) e))
+                             (cons label ann)))
+                         options))
          (choice (annotated-completing-read
                   table
                   :prompt "remove eval-after-load for => "
                   :require-match t))
-         (key (nth 1 (assoc choice options))))
+         (key (cadr (assoc choice options))))
     (setq after-load-alist (assoc-delete-all key after-load-alist))
     (message "Removed `with-eval-after-load' entries for %S" key)))
 

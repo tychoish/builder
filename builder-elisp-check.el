@@ -1,7 +1,7 @@
 ;;; builder-elisp-check.el --- Structured, cached checks for Elisp packages -*- lexical-binding: t; -*-
 
-;; Author: sam kleinman <sam@tychoish.com>
-;; Maintainer: sam kleinman <sam@tychoish.com>
+;; Author: sam kleinman <garen@tychoish.com>
+;; Maintainer: sam kleinman <garen@tychoish.com>
 ;; Keywords: tools, lisp, convenience
 
 ;; This file is not part of GNU Emacs.
@@ -42,6 +42,7 @@
 (require 'subr-x)
 (require 'f)
 (require 'builder-elisp)
+(require 'builder-elisp-lint)
 
 (defvar checkdoc-diagnostic-buffer)
 (defvar checkdoc-autofix-flag)
@@ -148,11 +149,18 @@ LINE is 0 when unknown.  When RULE is non-nil, attach it as `:rule'."
 (defun builder-elisp-check--static-severity (rule raw-severity)
   "Return severity for static RULE given RAW-SEVERITY from builder-elisp.
 CI-gating rules and explicit error severities remain \"error\";
-advisory complexity and style checks become \"info\"."
-  (if (or (member rule builder-elisp-check--gating-static-rules)
+registered rule severity is consulted for non-gating rules, defaulting
+to \"info\" for advisory complexity and style checks."
+  (let* ((reg (and (fboundp 'builder-elisp-lint-get-rule)
+                   (builder-elisp-lint-get-rule (intern rule))))
+         (reg-sev (and reg (symbol-name (builder-elisp-lint-rule-severity reg)))))
+    (cond
+     ((or (member rule builder-elisp-check--gating-static-rules)
           (equal raw-severity "error"))
-      "error"
-    "info"))
+      "error")
+     ((and reg-sev (not (equal reg-sev "error")))
+      reg-sev)
+     (t "info"))))
 
 (defun builder-elisp-check--style-summary (findings max-samples)
   "Aggregate info FINDINGS by rule into a vector capped at MAX-SAMPLES."
@@ -344,25 +352,33 @@ match CI `fail-on-warning: true'."
   "Return package-lint findings for the current buffer, which visits FILE.
 Secondary files are linted against MAIN, the package's main file."
   (let ((package-lint-main-file (and main (not (f-equal-p main file)) main)))
-    (mapcar (lambda (e)
-              (builder-elisp-check--finding
-               'package-lint file (nth 0 e)
-               (if (eq (nth 2 e) 'error) "error" "warning")
-               (nth 3 e)))
-            (package-lint-buffer))))
+    (seq-map (lambda (e)
+               (pcase-let ((`(,line ,_col ,level ,msg) e))
+                 (builder-elisp-check--finding
+                  'package-lint file line
+                  (if (eq level 'error) "error" "warning")
+                  msg)))
+             (package-lint-buffer))))
 
 (defun builder-elisp-check--relint (file)
   "Return relint findings for the current buffer, which visits FILE.
 relint reports (MESSAGE POS END-POS ...); POS is a buffer position."
-  (mapcar (lambda (e)
-            (builder-elisp-check--finding
-             'relint file
-             (and (integerp (nth 1 e)) (line-number-at-pos (nth 1 e)))
-             "warning" (nth 0 e)))
-          (relint-buffer (current-buffer))))
+  (seq-map (lambda (e)
+             (pcase-let ((`(,msg ,pos . ,_) e))
+               (builder-elisp-check--finding
+                'relint file
+                (and (integerp pos) (line-number-at-pos pos))
+                "warning" msg)))
+           (relint-buffer (current-buffer))))
 
-(defun builder-elisp-check--static (file)
-  "Return builder static-analysis findings for the current buffer (FILE)."
+(defun builder-elisp-check--normalize-rules (rules)
+  "Normalize optional RULES list of strings or symbols to symbols."
+  (when rules
+    (seq-map (lambda (r) (if (stringp r) (intern r) r)) rules)))
+
+(defun builder-elisp-check--static (file &optional rules)
+  "Return builder static-analysis findings for the current buffer (FILE).
+Optional RULES restricts execution to those rule ID symbols."
   (seq-map (lambda (f)
              (let* ((rule (builder-elisp-check--static-rule-name f))
                     (sev (builder-elisp-check--static-severity
@@ -373,7 +389,7 @@ relint reports (MESSAGE POS END-POS ...); POS is a buffer position."
                 sev
                 (format "[%s] %s" rule (plist-get f :message))
                 rule)))
-           (builder-elisp-lint-findings (current-buffer))))
+           (builder-elisp-lint-findings (current-buffer) :rules rules)))
 
 (defun builder-elisp-check--unavailable (tool)
   "Return nil if TOOL can run, else a string saying why it cannot."
@@ -382,18 +398,20 @@ relint reports (MESSAGE POS END-POS ...); POS is a buffer position."
     ('relint (unless (require 'relint nil t) "relint not installed"))
     (_ nil)))
 
-(defun builder-elisp-check--file-findings (file root main tools &optional strict)
+(defun builder-elisp-check--file-findings (file root main tools &optional strict rules)
   "Return (FINDINGS . HITS) for FILE under ROOT, running TOOLS.
 MAIN is the package's main file.  Compile findings are cached against
-every source file in ROOT and STRICT; the rest against FILE alone."
+every source file in ROOT and STRICT; the rest against FILE alone.
+RULES optionally filters static lint rules."
   (let ((stamp (builder-elisp-check--stamp file))
         (hits 0)
         findings
         (source nil))
     (cl-flet* ((buffer-run
-                 (tool fn)
+                 (tool fn &optional extra-key)
                  (let* ((r (builder-elisp-check--cached
-                            (list tool file) stamp
+                            (if extra-key (list tool file extra-key) (list tool file))
+                            stamp
                             (lambda ()
                               (unless source
                                 (setq source (generate-new-buffer " *builder-check-source*"))
@@ -427,7 +445,9 @@ every source file in ROOT and STRICT; the rest against FILE alone."
                          ('checkdoc (buffer-run 'checkdoc (lambda () (builder-elisp-check--checkdoc file))))
                          ('package-lint (buffer-run 'package-lint (lambda () (builder-elisp-check--package-lint file main))))
                          ('relint (buffer-run 'relint (lambda () (builder-elisp-check--relint file))))
-                         ('static (buffer-run 'static (lambda () (builder-elisp-check--static file))))
+                         ('static (buffer-run 'static
+                                              (lambda () (builder-elisp-check--static file rules))
+                                              rules))
                          (_ nil)))))))
         (when (buffer-live-p source) (kill-buffer source))))
     (cons findings hits)))
@@ -435,17 +455,18 @@ every source file in ROOT and STRICT; the rest against FILE alone."
 ;;;; Entry point
 
 ;;;###autoload
-(cl-defun builder-elisp-check-package (&optional root &key files tools strict
-                                                 summary min-severity
+(cl-defun builder-elisp-check-package (&optional root &key files tools rules
+                                                 strict summary min-severity
                                                  (max-samples 3) max-findings)
   "Check the Elisp package at ROOT and return structured findings.
 ROOT defaults to `default-directory'.  FILES overrides the discovered
 source list (absolute or relative to ROOT).  TOOLS is a list of symbols
-from `builder-elisp-check-tools' (default all).  When STRICT is non-nil,
-byte-compile runs with all warnings (including `free-vars' and
-`docstrings-wide') treated as errors.  Advisory complexity/style static
-checks carry severity \"info\" and do not fail even when STRICT is
-non-nil.
+from `builder-elisp-check-tools' (default all).  RULES optionally filters
+static lint rules to the listed rule IDs (symbols or strings).  When
+STRICT is non-nil, byte-compile runs with all warnings (including
+`free-vars' and `docstrings-wide') treated as errors.  Advisory
+complexity/style static checks carry severity \"info\" and do not fail
+even when STRICT is non-nil.
 
 SUMMARY defaults MIN-SEVERITY to \"warning\" when non-nil and \"info\"
 otherwise.  MIN-SEVERITY filters `:findings' to that severity or higher.
@@ -465,6 +486,7 @@ Returns a plist with `:status', `:root', `:files', `:errors',
          (main (builder-elisp-package--main-file root))
          (files (seq-map (lambda (f) (expand-file-name f root))
                          (or files (builder-elisp-check--sources root))))
+         (norm-rules (builder-elisp-check--normalize-rules rules))
          (tools (or tools builder-elisp-check-tools))
          (skipped nil)
          (active (seq-filter
@@ -481,21 +503,24 @@ Returns a plist with `:status', `:root', `:files', `:errors',
       (user-error "max-findings must be a non-negative integer: %S" max-findings))
     (seq-do (lambda (file)
               (pcase-let ((`(,found . ,n)
-                           (builder-elisp-check--file-findings file root main active strict)))
+                           (builder-elisp-check--file-findings
+                            file root main active strict norm-rules)))
                 (setq findings (append findings found))
                 (cl-incf hits n)))
             files)
     (when (memq 'static active)
       (seq-do (lambda (finding)
-                (setq findings
-                      (append findings
-                              (list (builder-elisp-check--finding
-                                     'static
-                                     (or (plist-get finding :file) root)
-                                     0
-                                     "error"
-                                     (plist-get finding :message)
-                                     (builder-elisp-check--package-static-rule finding))))))
+                (let ((rname (builder-elisp-check--package-static-rule finding)))
+                  (when (or (null norm-rules) (memq (intern rname) norm-rules))
+                    (setq findings
+                          (append findings
+                                  (list (builder-elisp-check--finding
+                                         'static
+                                         (or (plist-get finding :file) root)
+                                         0
+                                         "error"
+                                         (plist-get finding :message)
+                                         rname)))))))
               (builder-elisp-static-findings root nil)))
     (pcase-let* ((errors (seq-count #'builder-elisp-check--error-p findings))
                  (warnings (seq-count #'builder-elisp-check--warning-p findings))

@@ -865,5 +865,42 @@
           (should (= (length calls) 1))
           (should-not (buffer-live-p late-buf)))))))
 
+(ert-deftest builder-mcp-test/elisp-lint-rules-and-fix ()
+  "`elisp_lint_rules' lists rules and `elisp_lint_fix' defaults to dry-run."
+  (let* ((all-rules (append (builder-mcp-call-tool 'elisp_lint_rules nil) nil))
+         (attr-rules (append (builder-mcp-call-tool
+                              'elisp_lint_rules '(:category "attribution"))
+                             nil)))
+    (should (>= (length all-rules) 12))
+    (should (seq-some (lambda (r)
+                        (and (equal (plist-get r :id) "header-attribution-email")
+                             (eq (plist-get r :fixable) t)))
+                      attr-rules)))
+  (builder-mcp-test--with-dir dir
+    (let ((file (expand-file-name "demo.el" dir))
+          (cfg (expand-file-name ".builder-lint.eld" dir)))
+      (with-temp-file cfg
+        (insert "(:email-replacements ((\"old@example.com\" . \"new@example.com\")))\n"))
+      (with-temp-file file
+        (insert ";;; demo.el --- Demo -*- lexical-binding: t; -*-\n"
+                ";; Author: Ada <old@example.com>\n"
+                ";;; Code:\n(provide 'demo)\n"))
+      (let ((dry (builder-mcp-call-tool
+                  'elisp_lint_fix
+                  (list :directory dir :rules ["header-attribution-email"]))))
+        (should (eq (plist-get dry :dry_run) t))
+        (should (= (plist-get dry :edit_count) 1))
+        (should (= (plist-get dry :applied) 0)))
+      (let ((applied (builder-mcp-call-tool
+                      'elisp_lint_fix
+                      (list :directory dir
+                            :rules ["header-attribution-email"]
+                            :apply t))))
+        (should (eq (plist-get applied :dry_run) :json-false))
+        (should (= (plist-get applied :applied) 1)))
+      (with-temp-buffer
+        (insert-file-contents file)
+        (should (string-match-p "<new@example.com>" (buffer-string)))))))
+
 (provide 'test-builder-mcp)
 ;;; test-builder-mcp.el ends here

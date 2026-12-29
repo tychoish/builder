@@ -1,7 +1,7 @@
 ;;; builder-scaffold.el --- Scaffold Elisp package repositories and CI -*- lexical-binding: t; -*-
 
-;; Author: sam kleinman <sam@tychoish.com>
-;; Maintainer: sam kleinman <sam@tychoish.com>
+;; Author: sam kleinman <garen@tychoish.com>
+;; Maintainer: sam kleinman <garen@tychoish.com>
 ;; Keywords: tools, lisp, convenience
 
 ;; This file is not part of GNU Emacs.

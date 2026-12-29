@@ -1,7 +1,7 @@
 ;;; builder-isolate-elisp.el --- Isolated subprocess and daemon check runners -*- lexical-binding: t; -*-
 
-;; Author: sam kleinman <sam@tychoish.com>
-;; Maintainer: sam kleinman <sam@tychoish.com>
+;; Author: sam kleinman <garen@tychoish.com>
+;; Maintainer: sam kleinman <garen@tychoish.com>
 ;; Version: 0.1.0
 ;; Keywords: tools, compilation
 
@@ -792,6 +792,7 @@ Populates BUFFER-NAME with the log/message half of the check's (SUCCESS-P
 . LOG) result and reports pass/fail with `alert', titled LABEL."
   (lambda (state value)
     (builder-emacs-conf--report-log buffer-name (cdr value))
+    ;; builder-lint: ignore-next style-symbol-value -- sprite promise API
     (alert (format "sprite check %s" (if (and (eq state :resolved) (car value)) "passed" "FAILED"))
            :title label)))
 
@@ -981,7 +982,7 @@ With a prefix argument, force recompilation of every file regardless of
 timestamps.  Returns the list of files that were recompiled."
   (interactive)
   (thread-last bootstrap-vendored-packages
-               (seq-map (lambda (spec) (expand-file-name (nth 1 spec) user-emacs-directory)))
+               (seq-map (lambda (spec) (expand-file-name (cadr spec) user-emacs-directory)))
                (seq-filter #'file-directory-p)
                (seq-mapcat (lambda (dir) (directory-files dir t "\\.el\\'")))
                (seq-filter #'file-regular-p)
@@ -1016,19 +1017,20 @@ regenerated."
          (regenerated
           (seq-keep
            (lambda (spec)
-             (when (file-directory-p (expand-file-name (nth 1 spec) user-emacs-directory))
-               (let* ((dir (expand-file-name (nth 1 spec) user-emacs-directory))
-                      (output (expand-file-name (format "%s-autoloads.el" (car spec)) dir))
-                      (out-buf (generate-new-buffer " *loaddefs-generate*"))
-                      (status (unwind-protect
-                                  (call-process "emacs" nil out-buf nil
-                                                "--batch" "--eval"
-                                                (format "(loaddefs-generate %S %S)" dir output))
-                                (kill-buffer out-buf))))
-                 (if (zerop status)
-                     (car spec)
-                   (message "builder: loaddefs-generate failed for %s" (car spec))
-                   nil))))
+             (pcase-let* ((`(,pkg ,rel-dir . ,_) spec)
+                          (dir (expand-file-name rel-dir user-emacs-directory)))
+               (when (file-directory-p dir)
+                 (let* ((output (expand-file-name (format "%s-autoloads.el" pkg) dir))
+                        (out-buf (generate-new-buffer " *loaddefs-generate*"))
+                        (status (unwind-protect
+                                    (call-process "emacs" nil out-buf nil
+                                                  "--batch" "--eval"
+                                                  (format "(loaddefs-generate %S %S)" dir output))
+                                  (kill-buffer out-buf))))
+                   (if (zerop status)
+                       pkg
+                     (message "builder: loaddefs-generate failed for %s" pkg)
+                     nil)))))
            specs)))
     (when (called-interactively-p 'interactive)
       (message "builder: regenerated loaddefs for %s"

@@ -1,7 +1,7 @@
 ;;; builder-elisp.el --- Emacs Lisp package management, test, and reload -*- lexical-binding: t; -*-
 
-;; Author: sam kleinman <sam@tychoish.com>
-;; Maintainer: sam kleinman <sam@tychoish.com>
+;; Author: sam kleinman <garen@tychoish.com>
+;; Maintainer: sam kleinman <garen@tychoish.com>
 ;; Version: 0.1.0
 ;; Keywords: tools, lisp, elpa
 
@@ -24,6 +24,8 @@
 (require 'cl-lib)
 (require 'f)
 (require 'builder-core)
+(require 'builder-elisp-lint)
+(require 'builder-elisp-lint-rules)
 
 (declare-function builder--project-root "builder-core" ())
 (declare-function lm-header "lisp-mnt")
@@ -84,32 +86,6 @@ The value is used for `checkdoc-spellcheck-documentation-flag'."
 (defcustom builder-elisp-ert-prevent-focus t
   "Whether to prevent interactive ERT runs from stealing window focus."
   :type 'boolean
-  :group 'builder-elisp)
-
-(defcustom builder-elisp-max-nesting-depth 4
-  "Maximum recommended control-flow nesting depth inside a function."
-  :type 'integer
-  :group 'builder-elisp)
-
-(defcustom builder-elisp-max-boolean-depth 2
-  "Maximum recommended nesting depth of `and'/`or'/`not' in a guard."
-  :type 'integer
-  :group 'builder-elisp)
-
-(defcustom builder-elisp-max-boolean-clauses 4
-  "Maximum recommended operand count in one `and'/`or' guard expression."
-  :type 'integer
-  :group 'builder-elisp)
-
-(defcustom builder-elisp-max-cyclomatic-branches 12
-  "Maximum recommended decision branches in a single function."
-  :type 'integer
-  :group 'builder-elisp)
-
-(defcustom builder-elisp-lint-complexity-severity 'warning
-  "Severity emitted by complexity and style lint checks.
-Set to `error' to fail `builder-elisp-check-package' on violations."
-  :type '(choice (const warning) (const error))
   :group 'builder-elisp)
 
 (defcustom builder-elisp-elpaish-packages
@@ -352,12 +328,12 @@ The pseudo-package `emacs' is omitted."
     (insert-file-contents pkg-file)
     (goto-char (point-min))
     (let ((form (ignore-errors (read (current-buffer)))))
-      (when (and (consp form) (eq (car form) 'define-package))
-        (let ((reqs (nth 4 form)))
-          (when (and (consp reqs) (eq (car reqs) 'quote))
-            (setq reqs (cadr reqs)))
-          (seq-remove (lambda (it) (eq it 'emacs))
-                      (seq-map #'car reqs)))))))
+      (pcase form
+        (`(define-package ,_name ,_ver ,_doc ,reqs . ,_)
+         (when (and (consp reqs) (eq (car reqs) 'quote))
+           (setq reqs (cadr reqs)))
+         (seq-remove (lambda (it) (eq it 'emacs))
+                     (seq-map #'car reqs)))))))
 
 (defun builder-elisp-package--read-deps (file-or-root)
   "Return list of dep package symbols for the package at FILE-OR-ROOT.
@@ -536,31 +512,13 @@ ORIG-FN and ARGS identify the original ERT invocation."
   (advice-remove 'ert-run-tests-interactively #'builder--ert-no-focus-advice))
 
 (defun builder-elisp-check-alias-order (file-or-buffer)
-  "Check that `defvaralias' declarations appear before their `defcustom' referents.
+  "Check that `defvaralias' declarations precede their `defcustom' referents.
 FILE-OR-BUFFER is a file path or live buffer.  Returns a list of error strings."
-  (let (defcustoms errors)
-    (with-current-buffer (if (bufferp file-or-buffer)
-                             file-or-buffer
-                           (find-file-noselect file-or-buffer))
-      (save-excursion
-        (goto-char (point-min))
-        (let ((form nil))
-          (while (setq form (ignore-errors (read (current-buffer))))
-            (pcase form
-              (`(defcustom ,sym . ,_)
-               (push sym defcustoms))
-              (`(defvaralias ,alias ,referent . ,_)
-               (let ((ref-sym (cond ((and (consp referent) (eq (car referent) 'quote)) (cadr referent))
-                                    ((symbolp referent) referent)
-                                    (t nil)))
-                     (alias-sym (cond ((and (consp alias) (eq (car alias) 'quote)) (cadr alias))
-                                      ((symbolp alias) alias)
-                                      (t nil))))
-                 (when (and ref-sym (memq ref-sym defcustoms))
-                   (push (format "Alias `%s' should be declared before referent defcustom `%s'"
-                                 alias-sym ref-sym)
-                         errors)))))))))
-    (nreverse errors)))
+  (let ((buf (if (bufferp file-or-buffer)
+                 file-or-buffer
+               (find-file-noselect file-or-buffer))))
+    (seq-map (lambda (f) (plist-get f :message))
+             (builder-elisp-lint--check-alias-order-buffer buf))))
 
 (defun builder-elisp-check-docstrings (file-or-buffer &optional max-col)
   "Check docstrings in FILE-OR-BUFFER for width violations.
@@ -568,31 +526,11 @@ Width violations are lines exceeding MAX-COL (default 80).
 Checks every line of docstrings in `defun', `defmacro', `cl-defun',
 `cl-defmacro', `defvar', and `defcustom', matching Emacs 29+
 `docstrings-wide'.  Returns a list of error strings."
-  (let ((limit (or max-col 80))
-        errors)
-    (with-current-buffer (if (bufferp file-or-buffer)
-                             file-or-buffer
-                           (find-file-noselect file-or-buffer))
-      (save-excursion
-        (goto-char (point-min))
-        (let ((form nil))
-          (while (setq form (ignore-errors (read (current-buffer))))
-            (pcase form
-              (`(,(and type (or 'defcustom 'defvar 'defun 'defmacro 'cl-defun 'cl-defmacro)) ,sym . ,_)
-               (let ((doc (nth 3 form)))
-                 (when (stringp doc)
-                   (seq-do-indexed
-                    (lambda (line idx)
-                      (when (> (length line) limit)
-                        (push (if (zerop idx)
-                                  (format "Docstring first line for `%s' exceeds %d characters (%d chars)"
-                                          sym limit (length line))
-                                (format "%s `%s' docstring line %d exceeds %d characters (%d chars)"
-                                        (capitalize (symbol-name type))
-                                        sym (1+ idx) limit (length line)))
-                              errors)))
-                    (split-string doc "\n"))))))))))
-    (nreverse errors)))
+  (let ((buf (if (bufferp file-or-buffer)
+                 file-or-buffer
+               (find-file-noselect file-or-buffer))))
+    (seq-map (lambda (f) (plist-get f :message))
+             (builder-elisp-lint--check-docstrings-buffer buf max-col))))
 
 (defun builder-elisp--ci-loads-test-dir-p (root)
   "Return non-nil if ROOT's CI workflows put `test' in `load-paths'."
@@ -678,301 +616,43 @@ Returns a list of error strings."
                 errors))))
     errors))
 
-(defconst builder-elisp--control-flow-heads
-  '(if when unless cond pcase pcase-let pcase-let* when-let when-let*
-       if-let if-let* while dolist dotimes condition-case catch cl-case)
-  "Special forms and macros counted toward control-flow nesting depth.")
-
-(defconst builder-elisp--transparent-root-heads
-  '(let let* with-current-buffer save-excursion save-restriction
-        unwind-protect progn)
-  "Outer wrapper forms exempt from root-level control-flow depth counting.")
-
-(defconst builder-elisp--banned-cl-forms
-  '(cl-flet cl-labels cl-loop cl-some cl-every cl-find-if
-            cl-remove-if cl-remove-if-not cl-reduce)
-  "Disallowed `cl-lib' forms under repo Elisp style guidelines.")
-
-(defun builder-elisp--ast-defun-info (form)
-  "Extract (SYM . BODY) when FORM defines a function or macro."
-  (pcase form
-    (`(,(or 'defun 'cl-defun 'defmacro 'cl-defmacro) ,sym ,_args . ,rest)
-     (when (and (symbolp sym) (listp rest))
-       (when (stringp (car rest))
-         (setq rest (cdr rest)))
-       (while (and (consp (car rest))
-                   (memq (car (car rest)) '(declare interactive)))
-         (setq rest (cdr rest)))
-       (cons sym rest)))
-    (_ nil)))
-
-(defun builder-elisp--ast-list-max (items fn)
-  "Return the maximum integer returned by FN across proper/dotted ITEMS."
-  (let ((best 0)
-        (cur items))
-    (while (consp cur)
-      (setq best (max best (funcall fn (car cur))))
-      (setq cur (cdr cur)))
-    (if cur (max best (funcall fn cur)) best)))
-
-(defun builder-elisp--ast-max-depth (form &optional depth root-p)
-  "Return maximum control-flow nesting depth inside FORM.
-DEPTH is the enclosing control-flow level; ROOT-P exempts outer
-binding wrappers from adding depth."
-  (let ((d (or depth 0)))
-    (cond
-     ((or (not (consp form)) (eq (car form) 'quote))
-      d)
-     ((memq (car form) builder-elisp--control-flow-heads)
-      (builder-elisp--ast-list-max
-       (cdr form)
-       (lambda (sub) (builder-elisp--ast-max-depth sub (1+ d) nil))))
-     ((and root-p (memq (car form) builder-elisp--transparent-root-heads))
-      (builder-elisp--ast-list-max
-       (cdr form)
-       (lambda (sub) (builder-elisp--ast-max-depth sub d t))))
-     (t
-      (builder-elisp--ast-list-max
-       (cdr form)
-       (lambda (sub) (builder-elisp--ast-max-depth sub d nil)))))))
-
-(defun builder-elisp--ast-boolean-metrics (expr)
-  "Return (DEPTH . MAX-CLAUSES) for boolean expression EXPR."
-  (if (or (not (consp expr)) (eq (car expr) 'quote))
-      (cons 0 0)
-    (let ((head (car expr))
-          (tail (cdr expr)))
-      (if (memq head '(and or not))
-          (let ((sub-depth 0)
-                (max-clauses (if (memq head '(and or)) (safe-length tail) 0))
-                (cur tail))
-            (while (consp cur)
-              (pcase-let ((`(,cd . ,cc)
-                           (builder-elisp--ast-boolean-metrics (car cur))))
-                (setq sub-depth (max sub-depth cd))
-                (setq max-clauses (max max-clauses cc)))
-              (setq cur (cdr cur)))
-            (cons (1+ sub-depth) max-clauses))
-        (cons 0 0)))))
-
-(defun builder-elisp--ast-if-depth (form)
-  "Return maximum nested `if' depth inside FORM."
-  (cond
-   ((or (not (consp form)) (eq (car form) 'quote)) 0)
-   ((eq (car form) 'if)
-    (1+ (builder-elisp--ast-list-max (cdr form) #'builder-elisp--ast-if-depth)))
-   (t
-    (builder-elisp--ast-list-max (cdr form) #'builder-elisp--ast-if-depth))))
-
-(defun builder-elisp--ast-has-complex-rhs-p (form)
-  "Return non-nil if binding initializer FORM contains branching or loops."
-  (when (and (consp form) (not (eq (car form) 'quote)))
-    (or (memq (car form) '(cond pcase while dolist seq-do))
-        (>= (builder-elisp--ast-if-depth form) 2)
-        (let ((cur (cdr form))
-              (hit nil))
-          (while (and (consp cur) (not hit))
-            (setq hit (builder-elisp--ast-has-complex-rhs-p (car cur)))
-            (setq cur (cdr cur)))
-          hit))))
-
-(defun builder-elisp--ast-form-branches (head form)
-  "Count decision branches contributed directly by HEAD in FORM."
-  (pcase head
-    ((or 'if 'when 'unless 'while 'condition-case) 1)
-    ((or 'cond 'pcase 'cl-case)
-     (let ((n 0)
-           (arms (if (eq head 'cond) (cdr form) (cddr form))))
-       (when (listp arms)
-         (seq-do (lambda (arm)
-                   (when (and (consp arm) (not (memq (car arm) '(t _))))
-                     (setq n (1+ n))))
-                 arms))
-       n))
-    (_ 0)))
-
-(defun builder-elisp--ast-branch-count (form)
-  "Count control-flow decision branches in FORM."
-  (if (or (not (consp form)) (eq (car form) 'quote))
-      0
-    (let ((head (car form))
-          (sub 0)
-          (cur (if (consp (car form)) form (cdr form))))
-      (while (consp cur)
-        (setq sub (+ sub (builder-elisp--ast-branch-count (car cur))))
-        (setq cur (cdr cur)))
-      (+ (builder-elisp--ast-form-branches head form) sub))))
-
-(defun builder-elisp--ast-check-guard (expr line sym)
-  "Return boolean-complexity finding if EXPR at LINE in SYM exceeds limits."
-  (pcase-let ((`(,bdepth . ,bclauses) (builder-elisp--ast-boolean-metrics expr)))
-    (when (or (> bdepth builder-elisp-max-boolean-depth)
-              (> bclauses builder-elisp-max-boolean-clauses))
-      (list (list :line line
-                  :rule 'boolean-complexity
-                  :message (format "Guard in `%s' has boolean depth %d and %d clauses (consider extracting a `-p' predicate)"
-                                   sym bdepth bclauses))))))
-
-(defun builder-elisp--ast-check-let (bindings line sym)
-  "Return complex-let-binding findings for BINDINGS at LINE in SYM."
-  (let (out)
-    (when (listp bindings)
-      (seq-do (lambda (entry)
-                (when (and (consp entry) (consp (cdr entry))
-                           (symbolp (car entry))
-                           (builder-elisp--ast-has-complex-rhs-p (cadr entry)))
-                  (push (list :line line
-                              :rule 'complex-let-binding
-                              :message (format "Binding `%s' in `%s' embeds multi-branch logic or loops; extract a helper"
-                                               (car entry) sym))
-                        out)))
-              bindings))
-    (nreverse out)))
-
-(defun builder-elisp--ast-style-finding (line rule msg)
-  "Construct a raw static finding plist at LINE for RULE with MSG."
-  (list :line line :rule rule :message msg))
-
-(defun builder-elisp--append-in-loop-p (form in-while)
-  "Return non-nil when FORM accumulates via `append' inside `while'."
-  (when in-while
-    (pcase form
-      (`(setq ,var (append ,target . ,_))
-       (and (symbolp var) (eq var target))))))
-
-(defun builder-elisp--ast-node-findings (form line sym in-while)
-  "Collect findings for list FORM's head at LINE in SYM.
-IN-WHILE is non-nil inside a `while' body."
-  (let ((head (car form))
-        (tail (cdr form)))
-    (cond
-     ((memq head '(if when unless while))
-      (append
-       (when (consp tail)
-         (builder-elisp--ast-check-guard (car tail) line sym))
-       (when (and (eq head 'if) (= (safe-length tail) 2))
-         (list (builder-elisp--ast-style-finding
-                line 'style-if-without-else
-                (format "`%s' uses single-branch `if'; use `when' or `unless'" sym))))))
-     ((eq head 'cond)
-      (seq-mapcat (lambda (arm)
-                    (when (consp arm)
-                      (builder-elisp--ast-check-guard (car arm) line sym)))
-                  tail))
-     ((memq head '(let let* when-let* if-let* pcase-let*))
-      (builder-elisp--ast-check-let (car-safe tail) line sym))
-     ((memq head '(when-let if-let))
-      (list (builder-elisp--ast-style-finding
-             line 'style-deprecated-let
-             (format "`%s' uses deprecated `%s'; use `%s*'" sym head head))))
-     ((memq head builder-elisp--banned-cl-forms)
-      (list (builder-elisp--ast-style-finding
-             line 'style-banned-cl
-             (format "`%s' uses disallowed `%s'; prefer `seq' or named functions" sym head))))
-     ((memq head '(gethash puthash))
-      (list (builder-elisp--ast-style-finding
-             line 'style-gethash
-             (format "`%s' uses `%s'; use `map-elt'" sym head))))
-     ((builder-elisp--append-in-loop-p form in-while)
-      (list (builder-elisp--ast-style-finding
-             line 'style-append-in-loop
-             (format "`%s' accumulates via `append' in `while'; use `push'+`nreverse' or `seq-mapcat'" sym)))))))
-
-(defun builder-elisp--ast-walk-details (form line sym &optional in-while)
-  "Collect boolean, binding, and style findings in FORM at LINE for SYM.
-IN-WHILE is non-nil inside a `while' body."
-  (when (and (consp form) (not (eq (car form) 'quote)))
-    (let* ((head (car form))
-           (sub-while (or in-while (eq head 'while)))
-           (chunks (when (symbolp head)
-                     (list (builder-elisp--ast-node-findings
-                            form line sym in-while))))
-           (cur (if (consp head) form (cdr form))))
-      (while (consp cur)
-        (when-let* ((sub (builder-elisp--ast-walk-details
-                          (car cur) line sym sub-while)))
-          (push sub chunks))
-        (setq cur (cdr cur)))
-      (apply #'append (nreverse chunks)))))
-
-(defun builder-elisp--parse-ignore-rules (comment)
-  "Return suppressed rule symbols parsed from COMMENT above a form."
-  (when (and (stringp comment)
-             (string-match "builder-lint:[[:space:]]*ignore\\([^\n]*\\)" comment))
-    (seq-map #'intern (split-string (match-string 1 comment) nil t))))
-
-(defun builder-elisp--read-forms-with-lines ()
-  "Read top-level forms from current buffer as (LINE IGNORE-RULES . FORM)."
-  (save-excursion
-    (with-syntax-table emacs-lisp-mode-syntax-table
-      (goto-char (point-min))
-      (let (entries done)
-        (while (not done)
-          (let ((comment-start (point)))
-            (forward-comment most-positive-fixnum)
-            (let* ((ignore (builder-elisp--parse-ignore-rules
-                            (buffer-substring-no-properties comment-start (point))))
-                   (line (line-number-at-pos))
-                   (form (condition-case nil
-                             (read (current-buffer))
-                           (end-of-file (setq done t) nil)
-                           (invalid-read-syntax (setq done t) nil))))
-              (when form
-                (push (cons line (cons ignore form)) entries)))))
-        (nreverse entries)))))
-
-(defun builder-elisp--analyze-defun-entry (sym body line severity ignore)
-  "Analyze function SYM's BODY at LINE with SEVERITY, skipping IGNORE rules."
-  (let* ((depth (builder-elisp--ast-max-depth (cons 'progn body) 0 t))
-         (branches (builder-elisp--ast-branch-count (cons 'progn body)))
-         (raw (append
-               (when (> depth builder-elisp-max-nesting-depth)
-                 (list (builder-elisp--ast-style-finding
-                        line 'max-nesting-depth
-                        (format "Function `%s' has control-flow nesting depth %d (limit %d)"
-                                sym depth builder-elisp-max-nesting-depth))))
-               (when (> branches builder-elisp-max-cyclomatic-branches)
-                 (list (builder-elisp--ast-style-finding
-                        line 'cyclomatic-branches
-                        (format "Function `%s' has %d decision branches (limit %d)"
-                                sym branches builder-elisp-max-cyclomatic-branches))))
-               (seq-mapcat (lambda (f)
-                             (builder-elisp--ast-walk-details f line sym))
-                           body)))
-         (filtered (seq-remove (lambda (f)
-                                 (or (memq 'all ignore)
-                                     (memq (plist-get f :rule) ignore)))
-                               raw)))
-    (seq-map (lambda (f) (plist-put f :severity severity)) filtered)))
+(defun builder-elisp--complexity-config (file-or-buffer)
+  "Build effective lint config applying `builder-elisp-lint-complexity-severity'."
+  (let* ((file (if (bufferp file-or-buffer)
+                   (buffer-file-name file-or-buffer)
+                 file-or-buffer))
+         (base (builder-elisp-lint-effective-config file))
+         (existing (plist-get base :severities))
+         (sev builder-elisp-lint-complexity-severity)
+         (merged (copy-alist existing)))
+    (seq-do (lambda (id)
+              (unless (assq id merged)
+                (push (cons id sev) merged)))
+            builder-elisp-lint--complexity-rule-ids)
+    (plist-put (copy-sequence base) :severities merged)))
 
 (defun builder-elisp-check-complexity (file-or-buffer)
   "Check FILE-OR-BUFFER for flow-control complexity and style issues.
 Returns structured finding plists with :line, :rule, :severity, and
 :message.  Supports `;; builder-lint: ignore <rule>' comments above forms."
-  (let ((sev (symbol-name builder-elisp-lint-complexity-severity)))
-    (with-current-buffer (if (bufferp file-or-buffer)
-                             file-or-buffer
-                           (find-file-noselect file-or-buffer))
-      (seq-mapcat
-       (pcase-lambda (`(,line ,ignore . ,form))
-         (when-let* ((info (builder-elisp--ast-defun-info form)))
-           (builder-elisp--analyze-defun-entry
-            (car info) (cdr info) line sev ignore)))
-       (builder-elisp--read-forms-with-lines)))))
+  (let ((config (builder-elisp--complexity-config file-or-buffer)))
+    (builder-elisp-lint-file-findings
+     file-or-buffer
+     :config config
+     :rules builder-elisp-lint--complexity-rule-ids)))
 
-(defun builder-elisp-lint-findings (file-or-buffer)
+(cl-defun builder-elisp-lint-findings (file-or-buffer &key rules config)
   "Return structured static findings for FILE-OR-BUFFER.
-Includes `defvaralias' order, docstring widths (errors), and flow-control
-complexity and style checks (per `builder-elisp-lint-complexity-severity').
+Includes `defvaralias' order, docstring widths (errors), and registered
+lint rules (per rule severity or `builder-elisp-lint-complexity-severity').
+RULES optionally restricts execution to a list of rule ID symbols.
+CONFIG optionally overrides `.builder-lint.eld'.
 Each finding is a plist (:line LINE :severity STR :rule SYM :message MSG)."
-  (append
-   (seq-map (lambda (msg)
-              (list :line 0 :severity "error" :rule 'alias-order :message msg))
-            (builder-elisp-check-alias-order file-or-buffer))
-   (seq-map (lambda (msg)
-              (list :line 0 :severity "error" :rule 'docstrings-wide :message msg))
-            (builder-elisp-check-docstrings file-or-buffer))
-   (builder-elisp-check-complexity file-or-buffer)))
+  (let ((eff-config (or config (builder-elisp--complexity-config file-or-buffer))))
+    (builder-elisp-lint-file-findings
+     file-or-buffer
+     :config eff-config
+     :rules rules)))
 
 ;;;###autoload
 (defun builder-elisp-check-complexity-report (&optional file-or-buffer)
@@ -1125,11 +805,16 @@ In batch mode exits with status 1 if any file fails linting or compilation."
                     (let ((errs (package-lint-buffer)))
                       (when errs
                         (seq-do (lambda (e)
-                                  (message "[builder-lint] %s:%s:%s [%s]: %s"
-                                           (file-name-nondirectory it)
-                                           (nth 0 e) (nth 1 e) (nth 2 e) (nth 3 e)))
+                                  (pcase-let ((`(,line ,col ,level ,msg) e))
+                                    (message "[builder-lint] %s:%s:%s [%s]: %s"
+                                             (file-name-nondirectory it)
+                                             line col level msg)))
                                 errs)
-                        (cl-incf failed (length (seq-filter (lambda (e) (eq (nth 2 e) 'error)) errs)))))))
+                        (cl-incf failed
+                                 (length (seq-filter (lambda (e)
+                                                       (pcase-let ((`(,_ ,_ ,level . ,_) e))
+                                                         (eq level 'error)))
+                                                     errs)))))))
                 sources))
       (message "[builder-lint] completed with %d error(s)" failed)
       (when noninteractive
