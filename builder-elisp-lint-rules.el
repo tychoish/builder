@@ -9,8 +9,9 @@
 ;;; Commentary:
 ;;
 ;; Built-in declarative lint rules registered into `builder-elisp-lint-rules'.
-;; Covers the static gating rules (`alias-order', `docstrings-wide') and the
-;; complexity/style AST rules migrated from `builder-elisp.el'.
+;; Severable from `builder.el': depends only on Emacs 29.1+ built-in
+;; libraries and `builder-elisp-lint'.  Covers the static gating rules
+;; (`alias-order', `docstrings-wide') and complexity/style AST rules.
 
 ;;; Code:
 
@@ -246,6 +247,25 @@ binding wrappers from adding depth."
                          findings)))))))))
     (nreverse findings)))
 
+(defun builder-elisp-lint--check-docstring-text (type sym doc line limit)
+  "Return docstring width findings for TYPE SYM's DOC at LINE over LIMIT."
+  (let (out)
+    (when (stringp doc)
+      (seq-do-indexed
+       (lambda (doc-line idx)
+         (when (> (length doc-line) limit)
+           (push (list :line line
+                       :message
+                       (if (zerop idx)
+                           (format "Docstring first line for `%s' exceeds %d characters (%d chars)"
+                                   sym limit (length doc-line))
+                         (format "%s `%s' docstring line %d exceeds %d characters (%d chars)"
+                                 (capitalize (symbol-name type))
+                                 sym (1+ idx) limit (length doc-line))))
+                 out)))
+       (split-string doc "\n")))
+    (nreverse out)))
+
 (defun builder-elisp-lint--check-docstrings-buffer (buffer &optional max-col)
   "Return docstrings-wide findings for BUFFER with line limit MAX-COL."
   (let ((limit (or max-col 80))
@@ -263,22 +283,9 @@ binding wrappers from adding depth."
               (`(,(and type (or 'defcustom 'defvar 'defun 'defmacro
                                 'cl-defun 'cl-defmacro))
                  ,sym . ,_)
-               (let ((doc (car-safe (cdddr form))))
-                 (when (stringp doc)
-                   (seq-do-indexed
-                    (lambda (doc-line idx)
-                      (when (> (length doc-line) limit)
-                        (push (list :line line
-                                    :message
-                                    (if (zerop idx)
-                                        (format "Docstring first line for `%s' exceeds %d characters (%d chars)"
-                                                sym limit (length doc-line))
-                                      (format "%s `%s' docstring line %d exceeds %d characters (%d chars)"
-                                              (capitalize (symbol-name type))
-                                              sym (1+ idx) limit
-                                              (length doc-line))))
-                              findings)))
-                    (split-string doc "\n"))))))))))
+               (when-let* ((hits (builder-elisp-lint--check-docstring-text
+                                  type sym (car-safe (cdddr form)) line limit)))
+                 (setq findings (nconc (nreverse hits) findings)))))))))
     (nreverse findings)))
 
 ;;;; Rule definitions: static gating rules
@@ -491,6 +498,21 @@ binding wrappers from adding depth."
 
 ;;;; Rule: header-attribution-email
 
+(defun builder-elisp-lint--header-line-matches (eol line-num replacements)
+  "Collect outdated email matches between point and EOL at LINE-NUM."
+  (let (out)
+    (while (re-search-forward "<\\([^>\n]+\\)>" eol t)
+      (let* ((email (match-string-no-properties 1))
+             (replacement (map-elt replacements email)))
+        (when replacement
+          (push (list :line line-num
+                      :start (match-beginning 1)
+                      :end (match-end 1)
+                      :old email
+                      :new replacement)
+                out))))
+    (nreverse out)))
+
 (defun builder-elisp-lint--header-email-matches (buffer config)
   "Return outdated email matches in leading header lines of BUFFER.
 Only scans `;;' `Author:' and `Maintainer:' headers (and RFC-style
@@ -525,21 +547,9 @@ Each match is a plist with `:line', `:start', `:end', `:old', and `:new'."
                  (t
                   (setq done t)))
                 (when (and (not done) in-header)
-                  (let ((search-start bol))
-                    (while (re-search-forward "<\\([^>\n]+\\)>" eol t)
-                      (let* ((email (match-string-no-properties 1))
-                             (mstart (match-beginning 1))
-                             (mend (match-end 1))
-                             (replacement (map-elt replacements email)))
-                        (when replacement
-                          (push (list :line line-num
-                                      :start mstart
-                                      :end mend
-                                      :old email
-                                      :new replacement)
-                                matches)))
-                      (setq search-start (point)))
-                    (ignore search-start)))
+                  (when-let* ((line-hits (builder-elisp-lint--header-line-matches
+                                          eol line-num replacements)))
+                    (setq matches (nconc (nreverse line-hits) matches))))
                 (forward-line 1)))))))
     (nreverse matches)))
 
@@ -706,6 +716,41 @@ Each match is a plist with `:line', `:start', `:end', `:old', and `:new'."
                alts)))
     (nreverse out)))
 
+(defun builder-elisp-lint--check-symbol-value-eq (head form line)
+  "Flag keyword values compared via EQ/EQL in FORM at LINE."
+  (unless (memq (car-safe (cadr form)) '(car car-safe))
+    (when-let* ((kw (seq-find #'builder-elisp-lint--non-sentinel-keyword-p
+                              (cdr form))))
+      (list (list :line line
+                  :message (format "`%s' compares against keyword %s; prefer '%s"
+                                   head kw (substring (symbol-name kw) 1)))))))
+
+(defun builder-elisp-lint--check-symbol-value-memq (form line)
+  "Flag keyword literals checked via `memq' in FORM at LINE."
+  (pcase (car-safe (cddr form))
+    (`(quote ,items)
+     (when (listp items)
+       (when-let* ((kw (seq-find #'builder-elisp-lint--non-sentinel-keyword-p
+                                 items)))
+         (list (list :line line
+                     :message (format "`memq' checks keyword literal %s; prefer quoted symbols"
+                                      kw))))))))
+
+(defun builder-elisp-lint--check-symbol-value-pcase (form line)
+  "Flag bare keyword value arms inside `pcase' FORM at LINE."
+  (let (out)
+    (seq-do (lambda (arm)
+              (when (and (consp arm)
+                         (builder-elisp-lint--non-sentinel-keyword-p
+                          (car arm)))
+                (push (list :line line
+                            :message (format "`pcase' matches keyword value %s; prefer '%s"
+                                             (car arm)
+                                             (substring (symbol-name (car arm)) 1)))
+                      out)))
+            (cddr form))
+    (nreverse out)))
+
 (defun builder-elisp-lint--check-symbol-value-node (ctx)
   "Inspect AST node CTX for keyword or magic-string enum values."
   (let ((head (plist-get ctx :head))
@@ -713,21 +758,9 @@ Each match is a plist with `:line', `:start', `:end', `:old', and `:new'."
         (line (plist-get ctx :line)))
     (pcase head
       ((or 'eq 'eql)
-       (let ((kw (seq-find #'builder-elisp-lint--non-sentinel-keyword-p
-                           (cdr form))))
-         (when kw
-           (list (list :line line
-                       :message (format "`%s' compares against keyword %s; prefer '%s"
-                                        head kw (substring (symbol-name kw) 1)))))))
+       (builder-elisp-lint--check-symbol-value-eq head form line))
       ('memq
-       (pcase (car-safe (cddr form))
-         (`(quote ,items)
-          (when (listp items)
-            (when-let* ((kw (seq-find #'builder-elisp-lint--non-sentinel-keyword-p
-                                      items)))
-              (list (list :line line
-                          :message (format "`memq' checks keyword literal %s; prefer quoted symbols"
-                                           kw))))))))
+       (builder-elisp-lint--check-symbol-value-memq form line))
       ('member
        (unless (or (builder-elisp-lint--wire-context-p ctx)
                    (eq (car-safe (cadr form)) 'file-name-extension))
@@ -739,18 +772,7 @@ Each match is a plist with `:line', `:start', `:end', `:old', and `:new'."
               (list (list :line line
                           :message "`member' checks literal string enum; consider symbols outside wire boundaries")))))))
       ('pcase
-       (let (out)
-         (seq-do (lambda (arm)
-                   (when (and (consp arm)
-                              (builder-elisp-lint--non-sentinel-keyword-p
-                               (car arm)))
-                     (push (list :line line
-                                 :message (format "`pcase' matches keyword value %s; prefer '%s"
-                                                  (car arm)
-                                                  (substring (symbol-name (car arm)) 1)))
-                           out)))
-                 (cddr form))
-         (nreverse out)))
+       (builder-elisp-lint--check-symbol-value-pcase form line))
       ('list
        (builder-elisp-lint--check-list-keyword-values (cdr form) line))
       ('defcustom

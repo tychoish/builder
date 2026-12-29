@@ -9,8 +9,11 @@
 ;;; Commentary:
 ;;
 ;; Declarative, pure-Elisp lint rule registry and runner supporting `file',
-;; `form', `defun', and `ast-node' scopes.  Project configuration is loaded
-;; from `.builder-lint.eld' using `read' only (never `eval').
+;; `form', `defun', and `ast-node' scopes.  Severable from `builder.el':
+;; depends only on Emacs 29.1+ built-in libraries (`cl-lib', `map', `pcase',
+;; `seq', `subr-x') with zero references to other `builder-*' modules.
+;; Project configuration is loaded from `.builder-lint.eld' using `read'
+;; only (never `eval').
 ;;
 ;; Supports ignore pragmas in comments:
 ;;   ;; builder-lint: ignore-file <rule> ... [-- reason]
@@ -29,7 +32,7 @@
 
 (defgroup builder-elisp-lint nil
   "Declarative AST lint rules for Emacs Lisp."
-  :group 'builder-elisp
+  :group 'lisp
   :prefix "builder-elisp-lint-")
 
 (defcustom builder-elisp-lint-disabled-rules nil
@@ -298,24 +301,36 @@ Never evaluates code.  Returns nil when no config file exists."
 
 (defun builder-elisp-lint--parse-ignore-rules (comment)
   "Return form-level suppressed rule symbols from COMMENT above a form."
-  (let (rules)
+  (let (chunks)
     (when (stringp comment)
       (let ((start 0))
         (while (string-match
                 "builder-lint:[[:space:]]*ignore\\([[:space:]]+\\([^\n]*\\)\\)"
                 comment start)
           (setq start (match-end 0))
-          (setq rules (append rules
-                              (builder-elisp-lint--parse-rule-tokens
-                               (match-string 2 comment)))))))
-    (seq-uniq rules)))
+          (push (builder-elisp-lint--parse-rule-tokens
+                 (match-string 2 comment))
+                chunks))))
+    (seq-uniq (apply #'append (nreverse chunks)))))
+
+(defun builder-elisp-lint--line-has-code-p ()
+  "Return non-nil when the current line contains code before comments."
+  (save-excursion
+    (beginning-of-line)
+    (skip-chars-forward " \t")
+    (not (eq (char-after) ?\;))))
+
+(defun builder-elisp-lint--record-line-ignores (line-ignores line tokens)
+  "Append TOKENS to LINE-IGNORES hash table entry for LINE."
+  (setf (map-elt line-ignores line)
+        (append (map-elt line-ignores line) tokens)))
 
 (defun builder-elisp-lint--collect-buffer-ignores ()
   "Return (FILE-IGNORES . LINE-IGNORES) for the current buffer.
 FILE-IGNORES is a list of symbols from `ignore-file' comments.
 LINE-IGNORES is a hash table mapping line numbers to rule lists from
 `ignore-next' (targeting next line) and inline `ignore' comments."
-  (let ((file-ignores nil)
+  (let ((file-chunks nil)
         (line-ignores (make-hash-table :test #'eql)))
     (save-excursion
       (goto-char (point-min))
@@ -326,8 +341,8 @@ LINE-IGNORES is a hash table mapping line numbers to rule lists from
           (let* ((beg (match-beginning 0))
                  (end (match-end 0))
                  (kind (match-string-no-properties 1))
-                 (raw-tokens (match-string-no-properties 2))
-                 (tokens (builder-elisp-lint--parse-rule-tokens raw-tokens))
+                 (tokens (builder-elisp-lint--parse-rule-tokens
+                          (match-string-no-properties 2)))
                  (line (line-number-at-pos beg))
                  (in-comment (save-excursion
                                (nth 4 (syntax-ppss beg)))))
@@ -335,20 +350,16 @@ LINE-IGNORES is a hash table mapping line numbers to rule lists from
             (when (and in-comment tokens)
               (cond
                ((equal kind "ignore-file")
-                (setq file-ignores (append file-ignores tokens)))
+                (push tokens file-chunks))
                ((equal kind "ignore-next")
-                (let ((target (1+ line)))
-                  (setf (map-elt line-ignores target)
-                        (append (map-elt line-ignores target) tokens))))
-               ((equal kind "ignore")
-                (let ((has-code (save-excursion
-                                  (beginning-of-line)
-                                  (skip-chars-forward " \t")
-                                  (not (eq (char-after) ?\;)))))
-                  (when has-code
-                    (setf (map-elt line-ignores line)
-                          (append (map-elt line-ignores line) tokens)))))))))))
-    (cons (seq-uniq file-ignores) line-ignores)))
+                (builder-elisp-lint--record-line-ignores
+                 line-ignores (1+ line) tokens))
+               ((and (equal kind "ignore")
+                     (builder-elisp-lint--line-has-code-p))
+                (builder-elisp-lint--record-line-ignores
+                 line-ignores line tokens))))))))
+    (cons (seq-uniq (apply #'append (nreverse file-chunks)))
+          line-ignores)))
 
 (defun builder-elisp-lint--rule-ignored-p (rule-id file-ignores form-ignores line-ignores line)
   "Return non-nil if RULE-ID is suppressed at LINE by any ignore set."
@@ -470,6 +481,13 @@ scanning fails."
          (not (memq id (plist-get config :disabled)))
          (or (null rules-filter) (memq id rules-filter)))))
 
+(defun builder-elisp-lint--normalize-severity (value default-sev)
+  "Normalize finding severity VALUE to a string, falling back to DEFAULT-SEV."
+  (cond
+   ((symbolp value) (if value (symbol-name value) default-sev))
+   ((stringp value) value)
+   (t default-sev)))
+
 (defun builder-elisp-lint--normalize-findings (raw rule config file default-line
                                                    file-ignores form-ignores
                                                    line-ignores)
@@ -481,13 +499,10 @@ scanning fails."
     (thread-last raw
                  (seq-keep
                   (lambda (item)
-                    (let* ((rid (or (plist-get item :rule) id))
-                           (line (or (plist-get item :line) default-line 0))
-                           (sev (let ((s (plist-get item :severity)))
-                                  (cond
-                                   ((symbolp s) (if s (symbol-name s) default-sev))
-                                   ((stringp s) s)
-                                   (t default-sev)))))
+                    (let ((rid (or (plist-get item :rule) id))
+                          (line (or (plist-get item :line) default-line 0))
+                          (sev (builder-elisp-lint--normalize-severity
+                                (plist-get item :severity) default-sev)))
                       (unless (builder-elisp-lint--rule-ignored-p
                                rid file-ignores form-ignores line-ignores line)
                         (list :line line
@@ -558,71 +573,83 @@ AST-RULES is used only to decide whether to continue descending."
         (builder-elisp-lint--walk-children
          form start state ast-rules ctx-base visit)))))
 
+(defun builder-elisp-lint--walk-prefix-child (form list-start state ast-rules
+                                                   ctx-base visit)
+  "Walk reader-prefixed child of FORM at LIST-START; return non-nil if handled."
+  (when-let* ((_ list-start)
+              (_ (memq (car form) '(quote backquote function \` \, \,@)))
+              (_ (= (safe-length form) 2))
+              (inner-start (builder-elisp-lint--unwrap-prefix-span list-start)))
+    (let ((inner-end (save-excursion
+                       (goto-char inner-start)
+                       (ignore-errors (forward-sexp 1) (point))))
+          (next-state (append (list :parent form)
+                              (builder-elisp-lint--child-context
+                               state (car form) 0))))
+      (when (consp (cadr form))
+        (builder-elisp-lint--walk-ast
+         (cadr form) (cons inner-start inner-end)
+         next-state ast-rules ctx-base visit))
+      t)))
+
+(defun builder-elisp-lint--walk-pcase-arm (arm cspan state ast-rules ctx-base
+                                               visit)
+  "Walk a `pcase' ARM with pattern context on its car and code context on body."
+  (let* ((arm-spans (and (car-safe cspan)
+                         (builder-elisp-lint--list-child-spans (car cspan))))
+         (base-while (plist-get state :in-while))
+         (pat-state (list :parent arm :in-while base-while
+                          :in-setf nil :in-quote nil
+                          :in-backquote nil :in-pcase-pat t))
+         (body-state (list :parent arm :in-while base-while
+                           :in-setf nil :in-quote nil
+                           :in-backquote nil :in-pcase-pat nil))
+         (bidx 1)
+         (bcur (cdr arm)))
+    (when (consp (car arm))
+      (builder-elisp-lint--walk-ast
+       (car arm) (car-safe arm-spans) pat-state ast-rules ctx-base visit))
+    (while (consp bcur)
+      (when (consp (car bcur))
+        (builder-elisp-lint--walk-ast
+         (car bcur) (and arm-spans (nth bidx arm-spans))
+         body-state ast-rules ctx-base visit))
+      (setq bidx (1+ bidx))
+      (setq bcur (cdr bcur)))))
+
+(defun builder-elisp-lint--walk-head-sym-p (idx head)
+  "Return non-nil when child IDX of HEAD is a symbol in operator position."
+  (and (zerop idx) (symbolp head)))
+
 (defun builder-elisp-lint--walk-children (form list-start state ast-rules ctx-base visit)
   "Descend into FORM's children with synchronized buffer spans."
   (let* ((head (car form))
          (child-spans (and list-start
                            (builder-elisp-lint--list-child-spans list-start)))
          (idx 0)
-         (cur form))
-    (when (and (memq head '(quote backquote function \` \, \,@))
-               (= (safe-length form) 2)
-               list-start)
-      (when-let* ((inner-start (builder-elisp-lint--unwrap-prefix-span list-start)))
-        (let* ((inner-end (save-excursion
-                            (goto-char inner-start)
-                            (ignore-errors (forward-sexp 1) (point))))
-               (next-state (append
-                            (list :parent form)
-                            (builder-elisp-lint--child-context state head 0))))
-          (when (consp (cadr form))
-            (builder-elisp-lint--walk-ast
-             (cadr form) (and inner-start (cons inner-start inner-end))
-             next-state ast-rules ctx-base visit))
-          (setq cur nil))))
+         (cur (unless (builder-elisp-lint--walk-prefix-child
+                       form list-start state ast-rules ctx-base visit)
+                form)))
     (while (consp cur)
       (let* ((child (car cur))
              (cspan (and child-spans (nth idx child-spans)))
              (arg-idx (if (symbolp head) (1- idx) idx))
-             (in-pcase-arm-pat (and (eq head 'pcase) (> idx 1) (consp child)))
              (next-state
               (if (zerop idx)
                   (append (list :parent form) state)
                 (append (list :parent form)
                         (builder-elisp-lint--child-context
                          state head (max 0 arg-idx))))))
-        (when (and (consp child) (not (and (zerop idx) (symbolp head))))
-          (when in-pcase-arm-pat
-            (let* ((arm-spans (and (car-safe cspan)
-                                   (builder-elisp-lint--list-child-spans (car cspan))))
-                   (pat-state (list :parent child
-                                    :in-while (plist-get state :in-while)
-                                    :in-setf nil
-                                    :in-quote nil
-                                    :in-backquote nil
-                                    :in-pcase-pat t)))
-              (when (consp (car child))
-                (builder-elisp-lint--walk-ast
-                 (car child) (car-safe arm-spans) pat-state ast-rules ctx-base visit))
-              (let ((bidx 1)
-                    (bcur (cdr child)))
-                (while (consp bcur)
-                  (when (consp (car bcur))
-                    (builder-elisp-lint--walk-ast
-                     (car bcur) (and arm-spans (nth bidx arm-spans))
-                     (list :parent child
-                           :in-while (plist-get state :in-while)
-                           :in-setf nil
-                           :in-quote nil
-                           :in-backquote nil
-                           :in-pcase-pat nil)
-                     ast-rules ctx-base visit))
-                  (setq bidx (1+ bidx))
-                  (setq bcur (cdr bcur))))
-              (setq child nil))))
-        (when (and (consp child) (not (and (zerop idx) (symbolp head))))
+        (cond
+         ((or (not (consp child))
+              (builder-elisp-lint--walk-head-sym-p idx head))
+          nil)
+         ((and (eq head 'pcase) (> idx 1))
+          (builder-elisp-lint--walk-pcase-arm
+           child cspan state ast-rules ctx-base visit))
+         (t
           (builder-elisp-lint--walk-ast
-           child cspan next-state ast-rules ctx-base visit)))
+           child cspan next-state ast-rules ctx-base visit))))
       (setq idx (1+ idx))
       (setq cur (cdr cur)))))
 
@@ -736,13 +763,17 @@ Accepts a file path or live buffer.  CONFIG and RULES match
 
 ;;;; Autofix engine
 
+(defun builder-elisp-lint--edit-items (raw)
+  "Normalize RAW edit return value into a list of edit plists."
+  (cond
+   ((null raw) nil)
+   ((keywordp (car-safe raw)) (list raw))
+   ((listp raw) raw)
+   (t nil)))
+
 (defun builder-elisp-lint--normalize-edits (raw rule file)
   "Normalize RAW edit descriptor(s) from RULE on FILE into a list."
-  (let ((items (cond
-                ((null raw) nil)
-                ((keywordp (car-safe raw)) (list raw))
-                ((listp raw) raw)
-                (t nil)))
+  (let ((items (builder-elisp-lint--edit-items raw))
         (id (symbol-name (builder-elisp-lint-rule-id rule))))
     (thread-last items
                  (seq-filter (lambda (e)
@@ -764,6 +795,18 @@ Accepts a file path or live buffer.  CONFIG and RULES match
                                     :description (or (plist-get e :description)
                                                      (format "Fix %s" id)))))))))
 
+(defun builder-elisp-lint--run-fix-rules (rules ctx file line file-ignores
+                                                form-ignores line-ignores)
+  "Collect normalized fix edits from RULES for CTX at LINE."
+  (seq-mapcat
+   (lambda (rule)
+     (unless (builder-elisp-lint--rule-ignored-p
+              (builder-elisp-lint-rule-id rule)
+              file-ignores form-ignores line-ignores line)
+       (when-let* ((raw (funcall (builder-elisp-lint-rule-fix rule) ctx)))
+         (builder-elisp-lint--normalize-edits raw rule file))))
+   rules))
+
 (defun builder-elisp-lint--collect-fix-edits (buffer file eff-config rules)
   "Collect normalized fix edit plists for BUFFER under EFF-CONFIG and RULES."
   (with-current-buffer buffer
@@ -780,18 +823,11 @@ Accepts a file path or live buffer.  CONFIG and RULES match
            (edits nil))
       (pcase-let ((`(,file-ignores . ,line-ignores)
                    (builder-elisp-lint--collect-buffer-ignores)))
-        (seq-do (lambda (rule)
-                  (let ((id (builder-elisp-lint-rule-id rule)))
-                    (unless (builder-elisp-lint--rule-ignored-p
-                             id file-ignores nil line-ignores 1)
-                      (let* ((ctx (list :file file :buffer buffer :line 1
-                                        :config eff-config :test-file-p test-p))
-                             (raw (funcall (builder-elisp-lint-rule-fix rule) ctx)))
-                        (setq edits
-                              (append edits
-                                      (builder-elisp-lint--normalize-edits
-                                       raw rule file)))))))
-                file-rules)
+        (when file-rules
+          (let ((ctx (list :file file :buffer buffer :line 1
+                           :config eff-config :test-file-p test-p)))
+            (setq edits (builder-elisp-lint--run-fix-rules
+                         file-rules ctx file 1 file-ignores nil line-ignores))))
         (when (or form-rules defun-rules ast-rules)
           (seq-do
            (pcase-lambda (`(,line ,start ,end ,form-ignores ,form))
@@ -802,52 +838,31 @@ Accepts a file path or live buffer.  CONFIG and RULES match
                                     :config eff-config :form form
                                     :form-start start :form-end end
                                     :sym sym :test-file-p test-p)))
-               (seq-do (lambda (rule)
-                         (let ((id (builder-elisp-lint-rule-id rule)))
-                           (unless (builder-elisp-lint--rule-ignored-p
-                                    id file-ignores form-ignores line-ignores line)
-                             (when-let* ((raw (funcall (builder-elisp-lint-rule-fix rule)
-                                                       form-ctx)))
-                               (setq edits
-                                     (append edits
-                                             (builder-elisp-lint--normalize-edits
-                                              raw rule file)))))))
-                       form-rules)
+               (when form-rules
+                 (setq edits (append edits
+                                     (builder-elisp-lint--run-fix-rules
+                                      form-rules form-ctx file line
+                                      file-ignores form-ignores line-ignores))))
                (when (and defun-rules info)
-                 (let ((dctx (append (list :args (cadr info) :body body)
-                                     form-ctx)))
-                   (seq-do (lambda (rule)
-                             (let ((id (builder-elisp-lint-rule-id rule)))
-                               (unless (builder-elisp-lint--rule-ignored-p
-                                        id file-ignores form-ignores line-ignores line)
-                                 (when-let* ((raw (funcall (builder-elisp-lint-rule-fix rule)
-                                                           dctx)))
-                                   (setq edits
-                                         (append edits
-                                                 (builder-elisp-lint--normalize-edits
-                                                  raw rule file)))))))
-                           defun-rules)))
+                 (setq edits (append edits
+                                     (builder-elisp-lint--run-fix-rules
+                                      defun-rules
+                                      (append (list :args (cadr info) :body body)
+                                              form-ctx)
+                                      file line
+                                      file-ignores form-ignores line-ignores))))
                (when ast-rules
-                 (let ((ctx-base (list :file file :buffer buffer :line line
-                                       :config eff-config :sym sym
-                                       :defun-body body :test-file-p test-p)))
-                   (builder-elisp-lint--walk-ast
-                    form (cons start end) nil ast-rules ctx-base
-                    (lambda (node-ctx)
-                      (let ((nline (plist-get node-ctx :line)))
-                        (seq-do (lambda (rule)
-                                  (let ((id (builder-elisp-lint-rule-id rule)))
-                                    (unless (builder-elisp-lint--rule-ignored-p
-                                             id file-ignores form-ignores
-                                             line-ignores nline)
-                                      (when-let* ((raw (funcall
-                                                        (builder-elisp-lint-rule-fix rule)
-                                                        node-ctx)))
-                                        (setq edits
-                                              (append edits
-                                                      (builder-elisp-lint--normalize-edits
-                                                       raw rule file)))))))
-                                ast-rules))))))))
+                 (builder-elisp-lint--walk-ast
+                  form (cons start end) nil ast-rules
+                  (list :file file :buffer buffer :line line
+                        :config eff-config :sym sym
+                        :defun-body body :test-file-p test-p)
+                  (lambda (node-ctx)
+                    (when-let* ((found (builder-elisp-lint--run-fix-rules
+                                        ast-rules node-ctx file
+                                        (plist-get node-ctx :line)
+                                        file-ignores form-ignores line-ignores)))
+                      (setq edits (append edits found))))))))
            (builder-elisp-lint--read-forms))))
       edits)))
 
@@ -910,6 +925,17 @@ Returns (OK . RESULT-OR-ERROR)."
           (cons t (buffer-string)))
       (error (cons nil (error-message-string err))))))
 
+(defun builder-elisp-lint--write-fixed-target (target file is-buf text)
+  "Write fixed TEXT back to live buffer TARGET or FILE path."
+  (if is-buf
+      (with-current-buffer target
+        (let ((pos (point)))
+          (erase-buffer)
+          (insert text)
+          (goto-char (min pos (point-max)))))
+    (with-temp-file file
+      (insert text))))
+
 (defun builder-elisp-lint--fix-one-target (target rules config dry-run)
   "Run autofix on a single file path or live buffer TARGET.
 Returns a plist (:file :edits :skipped :error)."
@@ -923,38 +949,36 @@ Returns a plist (:file :edits :skipped :error)."
                         (buffer-string))))
          (buf (generate-new-buffer " *builder-lint-fix*")))
     (unwind-protect
-        (with-current-buffer buf
-          (insert orig-text)
-          (delay-mode-hooks (emacs-lisp-mode))
-          (let ((paren-err (condition-case err
-                               (progn (goto-char (point-min)) (check-parens) nil)
-                             (error (error-message-string err)))))
-            (if paren-err
+        (cl-block fix-target
+          (with-current-buffer buf
+            (insert orig-text)
+            (delay-mode-hooks (emacs-lisp-mode))
+            (when-let* ((paren-err (condition-case err
+                                       (progn (goto-char (point-min))
+                                              (check-parens) nil)
+                                     (error (error-message-string err)))))
+              (cl-return-from fix-target
                 (list :file file :edits nil :skipped nil
-                      :error (format "Unbalanced parens: %s" paren-err))
-              (pcase-let* ((raw (builder-elisp-lint--collect-fix-edits
-                                 buf file eff-config rules))
-                           (`(,accepted . ,skipped)
-                            (builder-elisp-lint--partition-edits raw)))
-                (if (null accepted)
-                    (list :file file :edits nil :skipped skipped :error nil)
-                  (pcase-let ((`(,ok . ,result)
-                               (builder-elisp-lint--apply-edits-to-string
-                                orig-text accepted)))
-                    (if (not ok)
-                        (list :file file :edits nil :skipped skipped
-                              :error (format "Autofix broke parens: %s" result))
-                      (unless dry-run
-                        (if is-buf
-                            (with-current-buffer target
-                              (let ((pos (point)))
-                                (erase-buffer)
-                                (insert result)
-                                (goto-char (min pos (point-max)))))
-                          (with-temp-file file
-                            (insert result))))
-                      (list :file file :edits accepted
-                            :skipped skipped :error nil))))))))
+                      :error (format "Unbalanced parens: %s" paren-err))))
+            (pcase-let* ((raw (builder-elisp-lint--collect-fix-edits
+                               buf file eff-config rules))
+                         (`(,accepted . ,skipped)
+                          (builder-elisp-lint--partition-edits raw)))
+              (when (null accepted)
+                (cl-return-from fix-target
+                  (list :file file :edits nil :skipped skipped :error nil)))
+              (pcase-let ((`(,ok . ,result)
+                           (builder-elisp-lint--apply-edits-to-string
+                            orig-text accepted)))
+                (unless ok
+                  (cl-return-from fix-target
+                    (list :file file :edits nil :skipped skipped
+                          :error (format "Autofix broke parens: %s" result))))
+                (unless dry-run
+                  (builder-elisp-lint--write-fixed-target
+                   target file is-buf result))
+                (list :file file :edits accepted
+                      :skipped skipped :error nil)))))
       (when (buffer-live-p buf)
         (kill-buffer buf)))))
 
