@@ -902,5 +902,16 @@
         (insert-file-contents file)
         (should (string-match-p "<new@example.com>" (buffer-string)))))))
 
+(ert-deftest builder-mcp-test/fast-batch-load-path-override ()
+  "`builder-emacs-conf--batch-override-dir' shadows installed `elpa/builder-*'."
+  (let* ((load-path (list "/tmp/home/.emacs.d/elpa/builder-20260101.0"
+                          "/tmp/other"))
+         (builder-emacs-conf--batch-override-dir "/tmp/src/builder")
+         (effective (builder-emacs-conf--fast-batch-load-path)))
+    (should (equal (car effective) "/tmp/src/builder"))
+    (should (member "/tmp/other" effective))
+    (should-not (seq-some (lambda (d) (string-match-p "/elpa/builder-[0-9]" d))
+                          effective))))
+
 (provide 'test-builder-mcp)
 ;;; test-builder-mcp.el ends here

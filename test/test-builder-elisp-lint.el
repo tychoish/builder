@@ -369,38 +369,68 @@
            (lines (seq-map (lambda (f) (plist-get f :line)) hits)))
       (should (equal lines '(1 2 3 4 5 6))))))
 
-(ert-deftest builder-lint-test/style-positional-nth-and-autofix ()
-  "style-positional-nth enforces exceptions, grouping, and safe autofix."
+(ert-deftest builder-lint-test/style-positional-nth-and-exceptions ()
+  "style-positional-nth enforces exceptions, grouping, and pcase-let advice."
   (with-temp-buffer
     (insert "(defun f-ok-dyn (i xs) (nth i xs))\n"
             "(defun f-ok-setf (xs) (setf (nth 0 xs) 1))\n"
             "(defun f-ok-org () (nth 2 (org-heading-components)))\n"
             "(defun f-bad-file (p) (nth 7 (file-attributes p)))\n"
             "(defun f-bad-group (e) (list (nth 0 e) (nth 2 e) (nth 3 e)))\n"
-            "(defun f-fix-zero (xs) (nth 0 xs))\n"
-            "(defun f-fix-one (xs) (nth 1 xs))\n")
+            "(defun f-bad-zero (xs) (nth 0 xs))\n"
+            "(defun f-bad-one (xs) (nth 1 xs))\n")
     (delay-mode-hooks (emacs-lisp-mode))
     (let* ((hits (builder-elisp-lint-buffer
                   (current-buffer) :file "/tmp/src/demo.el"
                   :rules '(style-positional-nth)))
            (lines (seq-map (lambda (f) (plist-get f :line)) hits))
-           (group-hit (seq-find (lambda (f) (= (plist-get f :line) 5)) hits)))
+           (group-hit (seq-find (lambda (f) (= (plist-get f :line) 5)) hits))
+           (zero-hit (seq-find (lambda (f) (= (plist-get f :line) 6)) hits)))
       (should (equal lines '(4 5 5 5 6 7)))
-      (should (string-match-p "pcase-let" (plist-get group-hit :message))))
+      (should (seq-every-p (lambda (f) (equal (plist-get f :severity) "info")) hits))
+      (should (string-match-p "pcase-let" (plist-get group-hit :message)))
+      (should (string-match-p "pcase-let" (plist-get zero-hit :message)))
+      (should-not (string-match-p "car\\|cadr" (plist-get zero-hit :message))))
     ;; Test files are exempted by default
     (should-not (builder-elisp-lint-buffer
                  (current-buffer) :file "/tmp/pkg/test/test-demo.el"
                  :rules '(style-positional-nth)))
-    ;; Autofix rewrites only isolated (nth 0 x) and (nth 1 x)
-    (let ((res (builder-elisp-lint-fix
-                (current-buffer) :rules '(style-positional-nth) :dry-run nil)))
-      (should (equal (plist-get res :status) "ok"))
-      (should (= (plist-get res :applied) 2))
-      (let ((text (buffer-string)))
-        (should (string-match-p "(defun f-fix-zero (xs) (car xs))" text))
-        (should (string-match-p "(defun f-fix-one (xs) (cadr xs))" text))
-        (should (string-match-p "(nth 0 e)" text))
-        (should (string-match-p "(nth 7 (file-attributes p))" text))))))
+    ;; No car/cadr autofix is registered
+    (should-not (builder-elisp-lint-rule-fix
+                 (builder-elisp-lint-get-rule 'style-positional-nth)))))
+
+(ert-deftest builder-lint-test/style-manual-rest-parsing ()
+  "style-manual-rest-parsing flags plist/loop parsing and exempts forwarding."
+  (with-temp-buffer
+    (insert "(defun bad-plist (&rest args) (plist-get args :foo))\n"
+            "(defun bad-loop (&rest args) (while args (pop args)))\n"
+            "(defun ok-fwd (&rest args) (apply #'list args))\n"
+            "(defmacro ok-body (&body body) `(progn ,@body))\n"
+            "(cl-defun ok-key (&key foo) foo)\n")
+    (delay-mode-hooks (emacs-lisp-mode))
+    (let* ((hits (builder-elisp-lint-buffer
+                  (current-buffer) :rules '(style-manual-rest-parsing)))
+           (lines (seq-map (lambda (f) (plist-get f :line)) hits)))
+      (should (equal lines '(1 2))))))
+
+(ert-deftest builder-lint-test/standalone-no-builder-deps ()
+  "Lint engine and rules load with zero other `builder-*' dependencies."
+  (let ((dir (file-name-directory (locate-library "builder-elisp-lint"))))
+    (seq-do
+     (lambda (name)
+       (with-temp-buffer
+         (insert-file-contents (expand-file-name name dir))
+         (goto-char (point-min))
+         (let (form)
+           (while (setq form (ignore-errors (read (current-buffer))))
+             (when (and (consp form)
+                        (eq (car form) 'require)
+                        (consp (cadr form))
+                        (eq (car (cadr form)) 'quote))
+               (let ((feat (cadr (cadr form))))
+                 (when (string-prefix-p "builder-" (symbol-name feat))
+                   (should (eq feat 'builder-elisp-lint)))))))))
+     '("builder-elisp-lint.el" "builder-elisp-lint-rules.el"))))
 
 (provide 'test-builder-elisp-lint)
 ;;; test-builder-elisp-lint.el ends here

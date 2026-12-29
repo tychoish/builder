@@ -58,6 +58,14 @@
   :type 'number
   :group 'builder-mcp)
 
+(defvar builder-emacs-conf--batch-override-dir)
+
+(defun builder-mcp--batch-override-dir (dir)
+  "Return DIR when it contains a local `builder-isolate-elisp.el' checkout."
+  (when (and (stringp dir)
+             (file-exists-p (expand-file-name "builder-isolate-elisp.el" dir)))
+    (expand-file-name dir)))
+
 (defun builder-mcp--on-cancel (fn)
   "Register FN with `mcpkit-on-cancel' when task cancellation is available."
   (when (fboundp 'mcpkit-on-cancel)
@@ -738,19 +746,21 @@ DEFAULT-SUMMARY sets the default for `:summary' when omitted."
              (max-samples (plist-get opts :max-samples))
              (max-findings (plist-get opts :max-findings)))
         (if (builder-mcp--flag args :isolated t)
-            (builder-mcp--run-batch-async
-             `(progn (require 'builder-elisp-check)
-                     (let ((builder-elisp-check-use-cache nil))
-                       (builder-elisp-check-package ,dir
-                                                    :files ',files
-                                                    :tools ',tools
-                                                    :rules ',rules
-                                                    :strict ,strict
-                                                    :summary ,summary
-                                                    :min-severity ,min-sev
-                                                    :max-samples ,max-samples
-                                                    :max-findings ,max-findings)))
-             done)
+            (let ((builder-emacs-conf--batch-override-dir
+                   (builder-mcp--batch-override-dir dir)))
+              (builder-mcp--run-batch-async
+               `(progn (require 'builder-elisp-check)
+                       (let ((builder-elisp-check-use-cache nil))
+                         (builder-elisp-check-package ,dir
+                                                      :files ',files
+                                                      :tools ',tools
+                                                      :rules ',rules
+                                                      :strict ,strict
+                                                      :summary ,summary
+                                                      :min-severity ,min-sev
+                                                      :max-samples ,max-samples
+                                                      :max-findings ,max-findings)))
+               done))
           (let ((builder-elisp-check-use-cache (builder-mcp--flag args :cache t)))
             (funcall done nil
                      (builder-elisp-check-package dir
@@ -855,36 +865,38 @@ DEFAULT-SUMMARY sets the default for `:summary' when omitted."
                (when active-proc
                  (builder-isolate-elisp--cancel-handle active-proc))))
             (unless cancelled
-              (setq active-proc
-                    (builder-emacs-conf--fast-batch-eval-async
-                     `(progn (require 'builder-elisp-check)
-                             (let ((builder-elisp-check-use-cache nil))
-                               (builder-elisp-check-package ,dir
-                                                            :tools '(parens compile static)
-                                                            :strict ,strict
-                                                            :summary ,summary
-                                                            :min-severity ,min-sev
-                                                            :max-samples ,max-samples
-                                                            :max-findings ,max-findings)))
-                     (lambda (preflight)
-                       (unless cancelled
-                         (let ((finish
-                                (lambda (tests)
-                                  (unless cancelled
-                                    (let ((ok (and (equal (plist-get preflight :status) "ok")
-                                                   (or (not run-tests)
-                                                       (equal (plist-get tests :status) "ok")))))
-                                      (funcall done nil
-                                               (list :status (if ok "ok" "failed")
-                                                     :success (if ok t :json-false)
-                                                     :root dir :strict (if strict t :json-false)
-                                                     :preflight preflight :tests tests
-                                                     :elapsed_ms (round (* 1000 (- (float-time) start))))))))))
-                           (if (not run-tests)
-                               (funcall finish nil)
-                             (setq active-proc
-                                   (builder-emacs-conf-package-test-report-async
-                                    finish dir :selector selector))))))))))
+              (let ((builder-emacs-conf--batch-override-dir
+                     (builder-mcp--batch-override-dir dir)))
+                (setq active-proc
+                      (builder-emacs-conf--fast-batch-eval-async
+                       `(progn (require 'builder-elisp-check)
+                               (let ((builder-elisp-check-use-cache nil))
+                                 (builder-elisp-check-package ,dir
+                                                              :tools '(parens compile static)
+                                                              :strict ,strict
+                                                              :summary ,summary
+                                                              :min-severity ,min-sev
+                                                              :max-samples ,max-samples
+                                                              :max-findings ,max-findings)))
+                       (lambda (preflight)
+                         (unless cancelled
+                           (let ((finish
+                                  (lambda (tests)
+                                    (unless cancelled
+                                      (let ((ok (and (equal (plist-get preflight :status) "ok")
+                                                     (or (not run-tests)
+                                                         (equal (plist-get tests :status) "ok")))))
+                                        (funcall done nil
+                                                 (list :status (if ok "ok" "failed")
+                                                       :success (if ok t :json-false)
+                                                       :root dir :strict (if strict t :json-false)
+                                                       :preflight preflight :tests tests
+                                                       :elapsed_ms (round (* 1000 (- (float-time) start))))))))))
+                             (if (not run-tests)
+                                 (funcall finish nil)
+                               (setq active-proc
+                                     (builder-emacs-conf-package-test-report-async
+                                      finish dir :selector selector)))))))))))
         (error (funcall done (error-message-string err) nil)))))))
 
 (mcpkit-register-tool 'builder_package_build 'builder

@@ -842,41 +842,14 @@ Each match is a plist with `:line', `:start', `:end', `:old', and `:new'."
                (list :n n
                      :expr expr
                      :grouped grouped
-                     :line (plist-get ctx :line)
-                     :start (plist-get ctx :form-start)
-                     :end (plist-get ctx :form-end))))))))))
-
-(defun builder-elisp-lint--nth-fix (ctx)
-  "Return safe autofix edit for isolated `(nth 0 x)' or `(nth 1 x)' in CTX."
-  (when-let* ((info (builder-elisp-lint--nth-match-info ctx))
-              (n (plist-get info :n))
-              (start (plist-get info :start))
-              (end (plist-get info :end))
-              (_ (and (not (plist-get info :grouped))
-                      (memq n '(0 1)))))
-    (let* ((buf (plist-get ctx :buffer))
-           (spans (with-current-buffer buf
-                    (builder-elisp-lint--list-child-spans start)))
-           (expr-span (pcase spans
-                        (`(,_ ,_ ,expr-s) expr-s)))
-           (accessor (if (= n 0) "car" "cadr")))
-      (when expr-span
-        (let ((expr-text (with-current-buffer buf
-                           (buffer-substring-no-properties
-                            (car expr-span) (cdr expr-span)))))
-          (list :start start
-                :end end
-                :line (plist-get info :line)
-                :replacement (format "(%s %s)" accessor expr-text)
-                :description (format "Rewrite (nth %d ...) to (%s ...)"
-                                     n accessor)))))))
+                     :line (plist-get ctx :line))))))))))
 
 (builder-elisp-define-rule
  'style-positional-nth
  :scope 'ast-node
  :severity 'info
  :category 'style
- :doc "Flag literal positional `nth' calls; prefer `pcase-let' or accessors."
+ :doc "Flag literal positional `nth' calls; prefer `pcase-let' or structs."
  :check (lambda (ctx)
           (when-let* ((info (builder-elisp-lint--nth-match-info ctx)))
             (let ((n (plist-get info :n))
@@ -884,22 +857,67 @@ Each match is a plist with `:line', `:start', `:end', `:old', and `:new'."
                   (grouped (plist-get info :grouped)))
               (list (list :line (plist-get info :line)
                           :message
-                          (cond
-                           (grouped
-                            (format "Literal `(nth %d %S)' is part of multiple positional lookups on `%S'; prefer `pcase-let' destructuring or a `cl-defstruct'/plist"
-                                    n expr expr))
-                           ((= n 0)
-                            "Literal `(nth 0 ...)' should use `car' or `pcase-let'")
-                           ((= n 1)
-                            "Literal `(nth 1 ...)' should use `cadr' or `pcase-let'")
-                           (t
-                            (format "Literal `(nth %d ...)' should use `pcase-let' destructuring or a `cl-defstruct'/plist"
-                                    n))))))))
- :fix #'builder-elisp-lint--nth-fix
+                          (if grouped
+                              (format "Literal `(nth %d %S)' is part of multiple positional lookups on `%S'; prefer `pcase-let' destructuring or a `cl-defstruct'/plist"
+                                      n expr expr)
+                            (format "Literal `(nth %d ...)' uses positional indexing; consider `pcase-let' destructuring or a `cl-defstruct'/plist"
+                                    n)))))))
  :examples (list :bad '("(defun f (xs) (nth 2 xs))")
                  :good '("(defun f (i xs) (nth i xs))"
                          "(defun f (xs) (setf (nth 0 xs) 1))"
                          "(defun f () (nth 1 (org-heading-components)))")))
+
+;;;; Rule: style-manual-rest-parsing
+
+(defun builder-elisp-lint--extract-rest-param (args)
+  "Return the `&rest' parameter symbol in lambda list ARGS, or nil."
+  (let ((found nil)
+        (cur args))
+    (while (and (consp cur) (not found))
+      (when (eq (car cur) '&rest)
+        (setq found (and (symbolp (cadr cur)) (cadr cur))))
+      (setq cur (cdr cur)))
+    found))
+
+(defun builder-elisp-lint--form-parses-rest-p (form rest-sym)
+  "Return non-nil when FORM manually parses `&rest' parameter REST-SYM."
+  (when (and (consp form) (not (eq (car form) 'quote)))
+    (or (pcase form
+          (`(,(or 'plist-get 'plist-put 'plist-member
+                  'lax-plist-get 'lax-plist-put)
+             ,target . ,_)
+           (eq target rest-sym))
+          (`(,(or 'pop 'cadr 'cddr 'cdar 'caar) ,target)
+           (eq target rest-sym))
+          (`(while ,cond-expr . ,_)
+           (or (eq cond-expr rest-sym)
+               (equal cond-expr `(consp ,rest-sym)))))
+        (let ((hit nil)
+              (cur form))
+          (while (and (consp cur) (not hit))
+            (setq hit (builder-elisp-lint--form-parses-rest-p
+                       (car cur) rest-sym))
+            (setq cur (cdr cur)))
+          hit))))
+
+(builder-elisp-define-rule
+ 'style-manual-rest-parsing
+ :scope 'defun
+ :severity 'info
+ :category 'style
+ :doc "Flag manual parsing of `&rest' args; prefer `cl-defun' with `&key'."
+ :check (lambda (ctx)
+          (when-let* ((rest-sym (builder-elisp-lint--extract-rest-param
+                                 (plist-get ctx :args)))
+                      (body (plist-get ctx :body))
+                      (_ (builder-elisp-lint--form-parses-rest-p
+                          (cons 'progn body) rest-sym)))
+            (list (list :line (plist-get ctx :line)
+                        :message (format "`%s' manually parses `&rest %s'; consider `cl-defun'/`cl-defmacro' with `&key'"
+                                         (plist-get ctx :sym) rest-sym)))))
+ :examples (list :bad '("(defun f (&rest args) (plist-get args :foo))")
+                 :good '("(defun f (&rest args) (apply #'list args))"
+                         "(cl-defun f (&key foo) foo)")))
 
 (provide 'builder-elisp-lint-rules)
 ;;; builder-elisp-lint-rules.el ends here

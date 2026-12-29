@@ -335,13 +335,20 @@ result -- e.g. FORM signaled outside its own `condition-case', as the
 
 ;;;; Fast subprocess transport -- no `package-initialize'
 
+(defvar builder-emacs-conf--batch-override-dir nil
+  "When non-nil, prepend this dir in `builder-emacs-conf--fast-batch-load-path'.
+Used when validating a local `builder' checkout so it shadows any stale
+installed copy under `elpa/builder-*'.")
+
 (defun builder-emacs-conf--fast-batch-load-path ()
   "Return the `load-path' used by fast batch children.
-The builder library directory comes first and installed copies of
-builder under an elpa directory are dropped."
-  (let ((builder-dir (builder-emacs-conf--builder-library-dir)))
+The builder library directory (or `builder-emacs-conf--batch-override-dir')
+comes first and installed copies of builder under an elpa directory are
+dropped."
+  (let ((builder-dir (or builder-emacs-conf--batch-override-dir
+                         (builder-emacs-conf--builder-library-dir))))
     (if builder-dir
-        (cons builder-dir
+        (cons (expand-file-name builder-dir)
               (seq-remove (lambda (dir)
                             (and (stringp dir)
                                  (string-match-p "/elpa/builder-[0-9]" dir)))
