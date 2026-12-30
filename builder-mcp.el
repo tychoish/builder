@@ -462,7 +462,7 @@ or a (SUCCESS . LOG) cons.  START-TIME is the `float-time' at start."
 
 (defun builder-mcp--flag (args key default)
   "Return the boolean ARGS value for KEY, or DEFAULT when absent.
-Handles both `:json-false' and JSON `false' decoded as `nil'."
+Handles both `:json-false' and JSON `false' decoded as nil."
   (if (not (plist-member args key))
       default
     (let ((value (plist-get args key)))
@@ -500,9 +500,9 @@ DEFAULT-SUMMARY sets the default for `:summary' when omitted."
       (user-error "Invalid min_severity %S (expected error, warning, or info)"
                   min-sev))
     (unless (or (null max-samples) (and (integerp max-samples) (>= max-samples 0)))
-      (user-error "max_samples must be a non-negative integer: %S" max-samples))
+      (user-error "Argument max_samples must be a non-negative integer: %S" max-samples))
     (unless (or (null max-findings) (and (integerp max-findings) (>= max-findings 0)))
-      (user-error "max_findings must be a non-negative integer: %S" max-findings))
+      (user-error "Argument max_findings must be a non-negative integer: %S" max-findings))
     (list :summary summary
           :min-severity min-sev
           :max-samples max-samples
@@ -523,7 +523,7 @@ DEFAULT-SUMMARY sets the default for `:summary' when omitted."
   (let ((has-port-fn (fboundp 'mcpkit-proxy--route-port))
         (has-list-fn (fboundp 'mcpkit-proxy-list-routes)))
     (unless (or has-port-fn has-list-fn)
-      (error "mcpkit-proxy route lookup is unavailable"))
+      (error "Route lookup via mcpkit-proxy is unavailable"))
     (let ((port (or (and has-port-fn (mcpkit-proxy--route-port target-id))
                     (when has-list-fn
                       (when-let* ((entry (seq-find
@@ -907,7 +907,7 @@ DEFAULT-SUMMARY sets the default for `:summary' when omitted."
           :repos repos)))
 
 (mcpkit-register-tool 'elisp_lint_sweep 'builder
-  :description "Read-only multi-repo Elisp lint or aggregated ripgrep sweep over an explicit list of repository paths. Orchestrates grepx-multi for pattern sweeps and candidate prefiltering (using each rule's :rg-pattern slot) and runs builder-elisp-lint in isolated batch subprocesses. Never modifies repository files."
+  :description "Read-only multi-repo Elisp lint or aggregated ripgrep sweep over an explicit list of repository paths. Orchestrates grepx-multi for pattern sweeps and candidate prefiltering (using each rule's :pattern slot) and runs builder-elisp-lint in isolated batch subprocesses. Never modifies repository files."
   :async t
   :input-schema '(:type "object"
                   :properties (:repos (:type "array" :items (:type "string")
@@ -1174,7 +1174,7 @@ DEFAULT-SUMMARY sets the default for `:summary' when omitted."
 (defun builder-mcp-call-tool (tool-name &optional args)
   "Call MCP tool TOOL-NAME on service \\='builder with plist ARGS."
   (when (and args (not (plistp args)))
-    (error "builder-mcp-call-tool expects a plist or nil for ARGS, got %S" args))
+    (error "Expected a plist or nil for ARGS, got %S" args))
   (let* ((service (mcpkit-get-service 'builder))
          (tool-str (if (symbolp tool-name) (symbol-name tool-name) tool-name))
          (tool (map-elt (mcpkit-service-tools service) tool-str))

@@ -89,7 +89,7 @@ untrusted per-repository configuration."
   fix
   doc
   examples
-  rg-pattern)
+  pattern)
 
 (defvar builder-elisp-lint-rules (make-hash-table :test #'eq)
   "Hash table mapping rule ID symbols to `builder-elisp-lint-rule' structs.")
@@ -97,8 +97,9 @@ untrusted per-repository configuration."
 ;;;; Registration and introspection
 
 (defun builder-elisp-lint--validate-rule-args
-    (id scope severity category check fix doc &optional rg-pattern)
-  "Validate arguments passed to `builder-elisp-define-rule'."
+    (id scope severity category check fix doc &optional pattern)
+  "Validate rule ID, SCOPE, SEVERITY, CATEGORY, CHECK, FIX, DOC, and PATTERN.
+Arguments mirror `builder-elisp-define-rule'."
   (unless (and (symbolp id) id)
     (user-error "Lint rule ID must be a non-nil symbol: %S" id))
   (unless (memq scope builder-elisp-lint-scopes)
@@ -116,13 +117,13 @@ untrusted per-repository configuration."
     (user-error "Rule `%s' :fix must be nil or a function, got %S" id fix))
   (unless (stringp doc)
     (user-error "Rule `%s' requires a docstring string, got %S" id doc))
-  (when (and rg-pattern (not (stringp rg-pattern)))
-    (user-error "Rule `%s' :rg-pattern must be nil or a string, got %S"
-                id rg-pattern)))
+  (when (and pattern (not (stringp pattern)))
+    (user-error "Rule `%s' :pattern must be nil or a string, got %S"
+                id pattern)))
 
 (cl-defun builder-elisp-define-rule
     (id &key scope (severity 'info) (category 'style)
-        (enabled t) check fix doc examples rg-pattern)
+        (enabled t) check fix doc examples pattern)
   "Register a declarative lint rule under ID in `builder-elisp-lint-rules'.
 SCOPE is one of `file', `form', `defun', or `ast-node'.
 SEVERITY is one of `error', `warning', or `info' (default `info').
@@ -134,10 +135,11 @@ FIX is an optional function receiving the context plist and returning
 nil or an edit plist (:start :end :replacement :description).
 DOC is a required docstring.  EXAMPLES is an optional plist with
 `:bad' and `:good' lists of source code strings.
-RG-PATTERN is an optional safe superset ripgrep regex for candidate
-file prefiltering."
+ENABLED controls whether the rule starts active (default t).
+PATTERN is an optional safe superset ripgrep regex for candidate file
+prefiltering."
   (builder-elisp-lint--validate-rule-args
-   id scope severity category check fix doc rg-pattern)
+   id scope severity category check fix doc pattern)
   (let ((rule (builder-elisp-lint-rule--create
                :id id
                :scope scope
@@ -148,7 +150,7 @@ file prefiltering."
                :fix fix
                :doc doc
                :examples examples
-               :rg-pattern rg-pattern)))
+               :pattern pattern)))
     (setf (map-elt builder-elisp-lint-rules id) rule)
     rule))
 
@@ -370,7 +372,8 @@ LINE-IGNORES is a hash table mapping line numbers to rule lists from
           line-ignores)))
 
 (defun builder-elisp-lint--rule-ignored-p (rule-id file-ignores form-ignores line-ignores line)
-  "Return non-nil if RULE-ID is suppressed at LINE by any ignore set."
+  "Return non-nil if RULE-ID is suppressed at LINE.
+Checks FILE-IGNORES, FORM-IGNORES, and LINE-IGNORES."
   (let ((at-line (and line-ignores (map-elt line-ignores line))))
     (or (memq 'all file-ignores)
         (memq rule-id file-ignores)
@@ -499,7 +502,9 @@ scanning fails."
 (defun builder-elisp-lint--normalize-findings (raw rule config file default-line
                                                    file-ignores form-ignores
                                                    line-ignores)
-  "Normalize RAW findings returned by RULE into standard finding plists."
+  "Normalize RAW findings returned by RULE for FILE under CONFIG.
+Uses DEFAULT-LINE when a finding lacks `:line' and filters against
+FILE-IGNORES, FORM-IGNORES, and LINE-IGNORES."
   (let ((id (builder-elisp-lint-rule-id rule))
         (default-sev (builder-elisp-lint--effective-severity rule config))
         (category (builder-elisp-lint-rule-category rule))
@@ -524,7 +529,9 @@ scanning fails."
 (defun builder-elisp-lint--run-rules (active-rules ctx config file default-line
                                                    file-ignores form-ignores
                                                    line-ignores)
-  "Execute ACTIVE-RULES with CTX and collect normalized findings."
+  "Execute ACTIVE-RULES with CTX for FILE under CONFIG.
+Uses DEFAULT-LINE as fallback line and filters against FILE-IGNORES,
+FORM-IGNORES, and LINE-IGNORES."
   (seq-mapcat
    (lambda (rule)
      (let ((id (builder-elisp-lint-rule-id rule)))
@@ -583,7 +590,8 @@ AST-RULES is used only to decide whether to continue descending."
 
 (defun builder-elisp-lint--walk-prefix-child (form list-start state ast-rules
                                                    ctx-base visit)
-  "Walk reader-prefixed child of FORM at LIST-START; return non-nil if handled."
+  "Walk reader-prefixed child of FORM at LIST-START.
+Threads STATE, AST-RULES, CTX-BASE, and VISIT; returns non-nil if handled."
   (when-let* ((_ list-start)
               (_ (memq (car form) '(quote backquote function \` \, \,@)))
               (_ (= (safe-length form) 2))
@@ -602,7 +610,8 @@ AST-RULES is used only to decide whether to continue descending."
 
 (defun builder-elisp-lint--walk-pcase-arm (arm cspan state ast-rules ctx-base
                                                visit)
-  "Walk a `pcase' ARM with pattern context on its car and code context on body."
+  "Walk a `pcase' ARM at CSPAN with pattern and body contexts.
+Threads STATE, AST-RULES, CTX-BASE, and VISIT."
   (let* ((arm-spans (and (car-safe cspan)
                          (builder-elisp-lint--list-child-spans (car cspan))))
          (base-while (plist-get state :in-while))
@@ -630,7 +639,8 @@ AST-RULES is used only to decide whether to continue descending."
   (and (zerop idx) (symbolp head)))
 
 (defun builder-elisp-lint--walk-children (form list-start state ast-rules ctx-base visit)
-  "Descend into FORM's children with synchronized buffer spans."
+  "Descend into FORM's children starting at LIST-START.
+Threads STATE, AST-RULES, CTX-BASE, and VISIT with synchronized spans."
   (let* ((head (car form))
          (child-spans (and list-start
                            (builder-elisp-lint--list-child-spans list-start)))
@@ -805,7 +815,8 @@ Accepts a file path or live buffer.  CONFIG and RULES match
 
 (defun builder-elisp-lint--run-fix-rules (rules ctx file line file-ignores
                                                 form-ignores line-ignores)
-  "Collect normalized fix edits from RULES for CTX at LINE."
+  "Collect normalized fix edits from RULES for CTX in FILE at LINE.
+Skips rules matched by FILE-IGNORES, FORM-IGNORES, or LINE-IGNORES."
   (seq-mapcat
    (lambda (rule)
      (unless (builder-elisp-lint--rule-ignored-p
@@ -816,7 +827,8 @@ Accepts a file path or live buffer.  CONFIG and RULES match
    rules))
 
 (defun builder-elisp-lint--collect-fix-edits (buffer file eff-config rules)
-  "Collect normalized fix edit plists for BUFFER under EFF-CONFIG and RULES."
+  "Collect normalized fix edits for BUFFER (path FILE).
+Applies EFF-CONFIG and active RULES."
   (with-current-buffer buffer
     (let* ((test-p (builder-elisp-lint-test-file-p file))
            (active (builder-elisp-lint-list-rules
@@ -934,7 +946,7 @@ Returns (OK . RESULT-OR-ERROR)."
       (error (cons nil (error-message-string err))))))
 
 (defun builder-elisp-lint--write-fixed-target (target file is-buf text)
-  "Write fixed TEXT back to live buffer TARGET or FILE path."
+  "Write fixed TEXT back to TARGET (live buffer when IS-BUF) or FILE."
   (if is-buf
       (with-current-buffer target
         (let ((pos (point)))
@@ -946,7 +958,8 @@ Returns (OK . RESULT-OR-ERROR)."
 
 (defun builder-elisp-lint--fix-one-target (target rules config dry-run)
   "Run autofix on a single file path or live buffer TARGET.
-Returns a plist (:file :edits :skipped :error)."
+Applies RULES under CONFIG; when DRY-RUN is non-nil, leaves TARGET
+unchanged.  Returns a plist (:file :edits :skipped :error)."
   (let* ((is-buf (bufferp target))
          (file (if is-buf (buffer-file-name target) (expand-file-name target)))
          (eff-config (builder-elisp-lint-effective-config file config))

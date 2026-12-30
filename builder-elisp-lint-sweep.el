@@ -14,7 +14,7 @@
 ;;
 ;; Uses `grepx-multi' (when loaded) for fast multi-repo ripgrep pattern
 ;; sweeps and candidate-file prefiltering derived directly from each rule's
-;; `:rg-pattern' slot in `builder-elisp-lint-rules'.  Executes exact AST
+;; `:pattern' slot in `builder-elisp-lint-rules'.  Executes exact AST
 ;; checks and dry-run autofix previews in isolated `emacs -Q --batch'
 ;; subprocesses.  All sweeps and previews are strictly read-only.
 
@@ -33,7 +33,7 @@
 (declare-function grepx-multi-available-p "grepx-multi")
 (declare-function grepx-multi-find-files-matching "grepx-multi")
 (declare-function grepx-multi-search-async "grepx-multi")
-(declare-function grepx-multi-grep "grepx-multi")
+(declare-function grepx-multi "grepx-multi")
 (declare-function agent-shell-queue-enqueue "agent-shell-queue-ui")
 (declare-function diff-mode "diff-mode")
 
@@ -262,7 +262,7 @@ EXTRA-EXCLUDES adds per-repository directory basenames to skip."
   (interactive)
   (clrhash builder-elisp-lint-sweep--cache))
 
-;;;; grepx-multi integration (rule-owned :rg-pattern prefilters)
+;;;; grepx-multi integration (rule-owned :pattern prefilters)
 
 (defun builder-elisp-lint-sweep--grepx-available-p ()
   "Return non-nil when `grepx-multi' search is loaded and usable."
@@ -271,12 +271,12 @@ EXTRA-EXCLUDES adds per-repository directory basenames to skip."
        (grepx-multi-available-p)))
 
 (defun builder-elisp-lint-sweep-prefilter-pattern (rules)
-  "Return combined ripgrep OR pattern for RULES from rule `:rg-pattern' slots.
-Returns nil when RULES is empty or any rule lacks a safe `:rg-pattern'."
+  "Return combined ripgrep OR pattern for RULES from rule `:pattern' slots.
+Returns nil when RULES is empty or any rule lacks a safe `:pattern'."
   (when rules
     (let ((patterns (seq-map (lambda (id)
                                (when-let* ((rule (builder-elisp-lint-get-rule id)))
-                                 (builder-elisp-lint-rule-rg-pattern rule)))
+                                 (builder-elisp-lint-rule-pattern rule)))
                              rules)))
       (unless (seq-some #'null patterns)
         (mapconcat (lambda (p) (format "(?:%s)" p)) patterns "|")))))
@@ -658,7 +658,7 @@ Calls ON-PROGRESS after each repo and ON-ALL-DONE with all snapshots."
            engine-dir on-progress)
   "Run an asynchronous read-only lint sweep across REPOS.
 Uses `grepx-multi' candidate prefiltering when loaded and every rule in
-RULES defines `:rg-pattern'.  REFRESH bypasses cache; MAX-SAMPLES caps
+RULES defines `:pattern'.  REFRESH bypasses cache; MAX-SAMPLES caps
 per-rule samples; CONCURRENCY bounds worker count; ENGINE-DIR overrides
 the lint engine location.  ON-PROGRESS gets (SNAP DONE TOTAL); ON-DONE
 receives the aggregated summary plist."
@@ -1086,15 +1086,15 @@ Renders one column per rule in TOP-RULES."
            (display-buffer buf)))))))
 
 (defun builder-elisp-lint-sweep-grep (&optional pattern)
-  "Search PATTERN across active sweep repos via `grepx-multi-grep'."
+  "Search PATTERN across active sweep repos via `grepx-multi'."
   (interactive
    (list (read-string "Multi-repo rg pattern: " (thing-at-point 'symbol))))
-  (unless (fboundp 'grepx-multi-grep)
+  (unless (fboundp 'grepx-multi)
     (user-error "`grepx-multi' is not loaded; load grepx-multi.el first"))
   (unless builder-elisp-lint-sweep--active-repos
     (user-error "No repositories configured in this sweep buffer"))
-  (grepx-multi-grep pattern builder-elisp-lint-sweep--active-repos
-                    :exclude-dirs builder-elisp-lint-sweep-excluded-dirs))
+  (grepx-multi pattern builder-elisp-lint-sweep--active-repos
+               :exclude-dirs builder-elisp-lint-sweep-excluded-dirs))
 
 (defun builder-elisp-lint-sweep-refresh (&optional force)
   "Re-run the lint sweep for the active triage buffer.

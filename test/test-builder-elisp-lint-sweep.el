@@ -2,7 +2,7 @@
 
 ;;; Commentary:
 ;; Unit and integration tests for `builder-elisp-lint-sweep' and rule
-;; `:rg-pattern' metadata.
+;; `:pattern' metadata.
 
 ;;; Code:
 
@@ -45,15 +45,15 @@
     (builder-sweep-test--git dir "commit" "-q" "-m" "init")
     dir))
 
-(ert-deftest builder-elisp-lint-sweep/rule-rg-pattern-slot ()
-  "Rule `:rg-pattern' lives on rule structs and gates combined regexes."
+(ert-deftest builder-elisp-lint-sweep/rule-pattern-slot ()
+  "Rule `:pattern' lives on rule structs and gates combined regexes."
   (let ((rule (builder-elisp-lint-get-rule 'style-gethash))
         (kw-rule (builder-elisp-lint-get-rule 'style-keyword-key))
         (sym-rule (builder-elisp-lint-get-rule 'style-symbol-value)))
-    (should (stringp (builder-elisp-lint-rule-rg-pattern rule)))
+    (should (stringp (builder-elisp-lint-rule-pattern rule)))
     (should (string-match-p "&optional"
-                            (builder-elisp-lint-rule-rg-pattern kw-rule)))
-    (should-not (builder-elisp-lint-rule-rg-pattern sym-rule))
+                            (builder-elisp-lint-rule-pattern kw-rule)))
+    (should-not (builder-elisp-lint-rule-pattern sym-rule))
     (should (stringp (builder-elisp-lint-sweep-prefilter-pattern
                       '(style-gethash header-attribution-email))))
     (should-not (builder-elisp-lint-sweep-prefilter-pattern

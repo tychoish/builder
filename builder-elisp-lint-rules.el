@@ -295,7 +295,7 @@ binding wrappers from adding depth."
  :scope 'file
  :severity 'error
  :category 'correctness
- :rg-pattern "\\bdefvaralias\\b"
+ :pattern "\\bdefvaralias\\b"
  :doc "Ensure `defvaralias' declarations precede their `defcustom' referents."
  :check (lambda (ctx)
           (builder-elisp-lint--check-alias-order-buffer
@@ -416,7 +416,7 @@ binding wrappers from adding depth."
  :scope 'ast-node
  :severity 'info
  :category 'style
- :rg-pattern "\\(if([[:space:]]|$)"
+ :pattern "\\(if([[:space:]]|$)"
  :doc "Flag single-branch `if' forms that should use `when' or `unless'."
  :check (lambda (ctx)
           (when (and (builder-elisp-lint--code-node-p ctx)
@@ -433,7 +433,7 @@ binding wrappers from adding depth."
  :scope 'ast-node
  :severity 'info
  :category 'style
- :rg-pattern "\\b(when-let|if-let)\\b"
+ :pattern "\\b(when-let|if-let)\\b"
  :doc "Flag deprecated `when-let' and `if-let' forms lacking `*'."
  :check (lambda (ctx)
           (when (and (builder-elisp-lint--code-node-p ctx)
@@ -451,7 +451,7 @@ binding wrappers from adding depth."
  :scope 'ast-node
  :severity 'info
  :category 'style
- :rg-pattern "\\bcl-(flet|labels|loop|some|every|find-if|remove-if|remove-if-not|reduce)\\b"
+ :pattern "\\bcl-(flet|labels|loop|some|every|find-if|remove-if|remove-if-not|reduce)\\b"
  :doc "Flag disallowed `cl-lib' iteration and local-function forms."
  :check (lambda (ctx)
           (when (and (builder-elisp-lint--code-node-p ctx)
@@ -470,7 +470,7 @@ binding wrappers from adding depth."
  :scope 'ast-node
  :severity 'info
  :category 'style
- :rg-pattern "\\b(gethash|puthash|remhash|maphash|clrhash)\\b"
+ :pattern "\\b(gethash|puthash|remhash|maphash|clrhash)\\b"
  :doc "Flag direct `gethash'/`puthash' calls; prefer `map-elt'."
  :check (lambda (ctx)
           (when (and (builder-elisp-lint--code-node-p ctx)
@@ -488,7 +488,7 @@ binding wrappers from adding depth."
  :scope 'ast-node
  :severity 'info
  :category 'style
- :rg-pattern "\\bappend\\b"
+ :pattern "\\bappend\\b"
  :doc "Flag quadratic `(setq var (append var ...))' accumulation in `while'."
  :check (lambda (ctx)
           (when (and (builder-elisp-lint--code-node-p ctx)
@@ -505,7 +505,8 @@ binding wrappers from adding depth."
 ;;;; Rule: header-attribution-email
 
 (defun builder-elisp-lint--header-line-matches (eol line-num replacements)
-  "Collect outdated email matches between point and EOL at LINE-NUM."
+  "Collect outdated email matches between point and EOL at LINE-NUM.
+REPLACEMENTS maps outdated email strings to their replacement values."
   (let (out)
     (while (re-search-forward "<\\([^>\n]+\\)>" eol t)
       (let* ((email (match-string-no-properties 1))
@@ -521,9 +522,10 @@ binding wrappers from adding depth."
 
 (defun builder-elisp-lint--header-email-matches (buffer config)
   "Return outdated email matches in leading header lines of BUFFER.
-Only scans `;;' `Author:' and `Maintainer:' headers (and RFC-style
-folded continuation lines) before `;;; Commentary:' or `;;; Code:'.
-Each match is a plist with `:line', `:start', `:end', `:old', and `:new'."
+Reads `:email-replacements' from CONFIG.  Only scans `;;' `Author:' and
+`Maintainer:' headers (and RFC-style folded continuation lines) before
+`;;; Commentary:' or `;;; Code:'.  Each match is a plist with `:line',
+`:start', `:end', `:old', and `:new'."
   (let ((replacements (plist-get config :email-replacements))
         matches)
     (when replacements
@@ -564,7 +566,7 @@ Each match is a plist with `:line', `:start', `:end', `:old', and `:new'."
  :scope 'file
  :severity 'info
  :category 'attribution
- :rg-pattern "^;;.*(Author|Maintainer):.*@"
+ :pattern "^;;.*(Author|Maintainer):.*@"
  :doc "Flag configured outdated emails in leading Author/Maintainer headers."
  :check (lambda (ctx)
           (seq-map
@@ -638,7 +640,7 @@ Each match is a plist with `:line', `:start', `:end', `:old', and `:new'."
        sym))))
 
 (defun builder-elisp-lint--check-optional-signature (form line)
-  "Return advisory finding if FORM's `&optional' list should use `&key'."
+  "Return advisory finding at LINE if FORM's `&optional' should use `&key'."
   (when-let* ((info (builder-elisp-lint-defun-info form)))
     (let* ((sym (car info))
            (opts (builder-elisp-lint--extract-optional-params (cadr info)))
@@ -657,7 +659,7 @@ Each match is a plist with `:line', `:start', `:end', `:old', and `:new'."
  :scope 'ast-node
  :severity 'info
  :category 'api
- :rg-pattern "\\b(plist-get|plist-put|plist-member|lax-plist-get|lax-plist-put)\\b|&optional\\b"
+ :pattern "\\b(plist-get|plist-put|plist-member|lax-plist-get|lax-plist-put)\\b|&optional\\b"
  :doc "Prefer :keyword plist keys and `&key' over flag-heavy `&optional'."
  :check (lambda (ctx)
           (when (builder-elisp-lint--code-node-p ctx)
@@ -693,7 +695,7 @@ Each match is a plist with `:line', `:start', `:end', `:old', and `:new'."
           text))))
 
 (defun builder-elisp-lint--check-list-keyword-values (args line)
-  "Flag keyword literals appearing in value positions of `(list :k v ...)'."
+  "Flag keyword literals in value positions of `(list :k v ...)' ARGS at LINE."
   (let ((cur args)
         (out nil))
     (while (and (consp cur) (consp (cdr cur)) (keywordp (car cur)))
@@ -708,7 +710,7 @@ Each match is a plist with `:line', `:start', `:end', `:old', and `:new'."
     (nreverse out)))
 
 (defun builder-elisp-lint--check-defcustom-type-keywords (form line)
-  "Flag non-sentinel keyword literals inside `defcustom' `:type' choices."
+  "Flag non-sentinel keywords in `defcustom' `:type' of FORM at LINE."
   (let ((type-spec (plist-get (cddddr form) :type))
         (out nil))
     (pcase type-spec
@@ -725,7 +727,7 @@ Each match is a plist with `:line', `:start', `:end', `:old', and `:new'."
     (nreverse out)))
 
 (defun builder-elisp-lint--check-symbol-value-eq (head form line)
-  "Flag keyword values compared via EQ/EQL in FORM at LINE."
+  "Flag keyword values compared via HEAD in FORM at LINE."
   (unless (memq (car-safe (cadr form)) '(car car-safe))
     (when-let* ((kw (seq-find #'builder-elisp-lint--non-sentinel-keyword-p
                               (cdr form))))
@@ -857,7 +859,7 @@ Each match is a plist with `:line', `:start', `:end', `:old', and `:new'."
  :scope 'ast-node
  :severity 'info
  :category 'style
- :rg-pattern "\\bnth\\b"
+ :pattern "\\bnth\\b"
  :doc "Flag literal positional `nth' calls; prefer `pcase-let' or structs."
  :check (lambda (ctx)
           (when-let* ((info (builder-elisp-lint--nth-match-info ctx)))
@@ -914,7 +916,7 @@ Each match is a plist with `:line', `:start', `:end', `:old', and `:new'."
  :scope 'defun
  :severity 'info
  :category 'style
- :rg-pattern "&rest\\b"
+ :pattern "&rest\\b"
  :doc "Flag manual parsing of `&rest' args; prefer `cl-defun' with `&key'."
  :check (lambda (ctx)
           (when-let* ((rest-sym (builder-elisp-lint--extract-rest-param
