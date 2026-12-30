@@ -1259,7 +1259,7 @@ or a resolved-but-unsuccessful result alike."
 
 (ert-deftest builder-test/candidate-functions-pre-populated ()
   "Verify default `builder-candidate-functions' has the 24 candidate generators."
-  (should (= (length builder-candidate-functions) 24))
+  (should (= (length builder-candidate-functions) 25))
   (should (memq 'builder-candidates-for-current-buffer-text-file builder-candidate-functions))
   (should (memq 'builder-candidates-for-elpaish-build-tasks builder-candidate-functions)))
 

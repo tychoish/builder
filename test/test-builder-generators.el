@@ -567,5 +567,43 @@
     (should (equal (reverse called) '((file "/tmp/test.org") (dir "/tmp/org-dir"))))
     (should (equal exits '(0 0)))))
 
+(ert-deftest test-builder-eliscript-candidates ()
+  (let ((root (make-temp-file "builder-eli-" t))
+        (consumer (make-temp-file "builder-eli-app-" t)))
+    (unwind-protect
+        (progn
+          (make-directory (expand-file-name "test/frontend" root) t)
+          (with-temp-file (expand-file-name "eliscript.json" root) (insert "{}"))
+          (with-temp-file (expand-file-name "webx-build.el" root) (insert ""))
+          (with-temp-file (expand-file-name "test/frontend/dom.test.eli" root) (insert ""))
+          (with-temp-file (expand-file-name "eliscript.json" consumer) (insert "{}"))
+          (with-temp-file (expand-file-name "playwright.config.mjs" consumer) (insert ""))
+          (let* ((root-cands (builder--eliscript-candidates-for-dir root))
+                 (root-names (mapcar #'builder-candidate-name root-cands))
+                 (build-cmd (builder-candidate-command
+                             (car (seq-filter (lambda (c)
+                                                (string= (builder-candidate-name c) "eliscript build"))
+                                              root-cands))))
+                 (app-cands (builder--eliscript-candidates-for-dir consumer))
+                 (app-names (mapcar #'builder-candidate-name app-cands))
+                 (app-cmd (builder-candidate-command
+                           (car (seq-filter (lambda (c)
+                                              (string= (builder-candidate-name c) "eliscript build"))
+                                            app-cands)))))
+            (should (member "eliscript build" root-names))
+            (should (member "eliscript check" root-names))
+            (should (member "eliscript lint" root-names))
+            (should (member "eliscript build-tests" root-names))
+            (should (member "eliscript test" root-names))
+            (should-not (member "eliscript test-browser" root-names))
+            (should (string-match-p "-L " build-cmd))
+            (should (member "eliscript build" app-names))
+            (should (member "eliscript test-browser" app-names))
+            (should-not (member "eliscript build-tests" app-names))
+            (should-not (member "eliscript test" app-names))
+            (should (string-match-p "package-initialize" app-cmd))))
+      (delete-directory root t)
+      (delete-directory consumer t))))
+
 (provide 'test-builder-generators)
 ;;; test-builder-generators.el ends here

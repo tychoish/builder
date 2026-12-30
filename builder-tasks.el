@@ -126,7 +126,8 @@ PATHS may be a path string or a list of paths."
     builder-candidates-for-emacs-lisp-file-isolated-check
     builder-candidates-for-emacs-lisp-package-isolated-test
     builder-candidates-for-emacs-conf-ci-tasks
-    builder-candidates-for-elpaish-build-tasks)
+    builder-candidates-for-elpaish-build-tasks
+    builder-candidates-for-eliscript-project)
   "List of functions that populate a table of possible compilation commands.
 Each function is called with four arguments:
   PROJECT-ROOT-DIRECTORY — absolute path to the project root.
@@ -1206,6 +1207,68 @@ Calls `builder-org-babel-execute-file' on each file found by
         :annotation "open ELPAish status and package track management buffer"))))
 
 
+
+(defun builder--eliscript-command (directory fn)
+  "Return a batch Emacs command running FN on Eliscript DIRECTORY."
+  (let* ((dir (expand-file-name directory))
+         (load-arg (if (file-readable-p (expand-file-name "webx-build.el" dir))
+                       (format "-L %s " (shell-quote-argument dir))
+                     "--eval '(package-initialize)' ")))
+    (format "emacs -Q --batch %s--eval %s"
+            load-arg
+            (shell-quote-argument
+             (format "(progn (require 'webx-build) (princ (%s %S)) (terpri))"
+                     fn dir)))))
+
+(defun builder--eliscript-candidates-for-dir (dir)
+  "Return `builder-candidate' entries for Eliscript project DIR."
+  (let ((test-dir (expand-file-name "test/frontend" dir))
+        (has-eli-tests (and (file-directory-p (expand-file-name "test/frontend" dir))
+                            (directory-files (expand-file-name "test/frontend" dir)
+                                             nil "\\.test\\.eli\\'")))
+        (has-playwright (file-readable-p (expand-file-name "playwright.config.mjs" dir))))
+    (delq nil
+          (list
+           (make-builder-candidate
+            :name "eliscript build"
+            :command (builder--eliscript-command dir "webx-build-frontend")
+            :directory dir
+            :annotation "compile and stage Eliscript frontend assets via webx-build")
+           (make-builder-candidate
+            :name "eliscript check"
+            :command (builder--eliscript-command dir "webx-check-frontend")
+            :directory dir
+            :annotation "run Eliscript core static checks via webx-build")
+           (make-builder-candidate
+            :name "eliscript lint"
+            :command (builder--eliscript-command dir "webx-lint-frontend")
+            :directory dir
+            :annotation "run Eliscript .eli lint rules via eliscript-analyzer")
+           (when has-eli-tests
+             (make-builder-candidate
+              :name "eliscript build-tests"
+              :command (builder--eliscript-command dir "webx-build-frontend-tests")
+              :directory dir
+              :annotation "compile and stage Eliscript frontend unit tests"))
+           (when (file-directory-p test-dir)
+             (make-builder-candidate
+              :name "eliscript test"
+              :command (builder--eliscript-command dir "webx-test-frontend")
+              :directory dir
+              :annotation "build and run frontend unit tests via webx-build"))
+           (when has-playwright
+             (make-builder-candidate
+              :name "eliscript test-browser"
+              :command (builder--eliscript-command dir "webx-test-browser")
+              :directory dir
+              :annotation "run Playwright browser acceptance tests via webx-build"))))))
+
+(builder-register-candidates
+ :no-hook t
+ :name "eliscript-project"
+ :pipeline
+ (seq-mapcat #'builder--eliscript-candidates-for-dir
+             (builder--directories-with-file directories "eliscript.json")))
 
 (provide 'builder-tasks)
 ;;; builder-tasks.el ends here
