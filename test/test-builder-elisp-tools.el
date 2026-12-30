@@ -607,6 +607,23 @@
     (should (string-match-p "builder-core" (map-elt table "builder-core")))
     (should (equal (seq-map #'car table) (sort (seq-map #'car table) #'string<)))))
 
+(ert-deftest builder-library-dir-skips-deleted-feature-file-test ()
+  "Fall back to `locate-library' when `feature-file' points to a deleted dir."
+  (require 'builder-isolate-elisp)
+  (let* ((tmp (make-temp-file "builder-live-" t))
+         (live-lib (expand-file-name "builder.el" tmp)))
+    (unwind-protect
+        (progn
+          (write-region ";; stub\n" nil live-lib nil 'silent)
+          (cl-letf (((symbol-function 'feature-file)
+                     (lambda (_feat) "/nonexistent/elpa/builder-0000/builder-isolate-elisp.elc"))
+                    ((symbol-function 'locate-library)
+                     (lambda (name &rest _)
+                       (when (equal name "builder") live-lib))))
+            (should (equal (builder-emacs-conf--builder-library-dir)
+                           (file-name-as-directory tmp)))))
+      (delete-directory tmp t))))
+
 ;;; Task-Augmented Builder MCP Tests
 
 (defun builder-tools-test--http-post (port body-plist &optional session-id)

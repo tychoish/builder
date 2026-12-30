@@ -279,12 +279,19 @@ name the way `*Compile-Log*' would be for an in-process compile; clears
       (insert (or output "")))))
 
 (defun builder-emacs-conf--builder-library-dir ()
-  "Return directory containing `builder' if resolvable."
-  (when-let* ((lib (or (and (featurep 'builder-isolate-elisp)
-                            (feature-file 'builder-isolate-elisp))
-                       (and (featurep 'builder) (feature-file 'builder))
-                       (locate-library "builder"))))
-    (file-name-directory lib)))
+  "Return an existing directory containing `builder' if resolvable.
+Skips stale `feature-file' paths whose ELPA directory was deleted during
+an in-place package upgrade, falling back to `locate-library'."
+  (seq-some
+   (lambda (lib)
+     (when (and (stringp lib) (file-exists-p lib))
+       (let ((dir (file-name-directory lib)))
+         (when (and dir (file-directory-p dir)) dir))))
+   (list (and (featurep 'builder-isolate-elisp)
+              (feature-file 'builder-isolate-elisp))
+         (and (featurep 'builder) (feature-file 'builder))
+         (locate-library "builder-isolate-elisp")
+         (locate-library "builder"))))
 
 (defun builder-emacs-conf--emacs-program ()
   "Return the path of the running Emacs executable, or \"emacs\"."
