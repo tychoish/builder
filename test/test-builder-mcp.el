@@ -913,5 +913,61 @@
     (should-not (seq-some (lambda (d) (string-match-p "/elpa/builder-[0-9]" d))
                           effective))))
 
+(ert-deftest builder-mcp-test/elisp-lint-sweep-dual-mode ()
+  "`elisp_lint_sweep' dispatches both AST and ripgrep modes asynchronously."
+  (let* ((svc (mcpkit-get-service 'builder))
+         (tool (map-elt (mcpkit-service-tools svc) "elisp_lint_sweep"))
+         (handler (mcpkit-tool-handler tool))
+         (ast-res nil)
+         (rg-res nil))
+    (should tool)
+    (should (mcpkit-tool-async tool))
+    (cl-letf (((symbol-function 'builder-elisp-lint-sweep-async)
+               (lambda (_repos on-done &rest _args)
+                 (funcall on-done
+                          '(:mode "ast-lint" :engine-dir "/tmp/b"
+                            :rg-prefiltered t :elapsed-ms 4 :repo-count 1
+                            :cached-count 0 :error-count 0 :total-findings 1
+                            :rules-summary ((:rule style-gethash :count 1
+                                             :repo-count 1 :severity "info"
+                                             :category "style" :fixable nil
+                                             :sample (:file "/tmp/r/a.el" :line 2
+                                                      :severity "info"
+                                                      :message "use map-elt"
+                                                      :fixable nil)))
+                            :repos ((:repo "r" :path "/tmp/r" :head "abc"
+                                     :dirty-p nil :status "ok" :cached nil
+                                     :rg-prefiltered t :files-scanned 1
+                                     :elapsed-ms 4 :config-file nil
+                                     :fixable-rules nil
+                                     :counts ((style-gethash . 1))
+                                     :samples ((style-gethash
+                                                . ((:file "/tmp/r/a.el" :line 2
+                                                    :severity "info"
+                                                    :message "use map-elt"
+                                                    :fixable nil))))
+                                     :errors nil))))))
+              ((symbol-function 'builder-elisp-lint-sweep-rg-async)
+               (lambda (pattern _repos on-done &rest _args)
+                 (funcall on-done
+                          (list :mode "ripgrep" :pattern pattern :elapsed-ms 2
+                                :target-count 1 :error-count 0 :total-matches 1
+                                :targets '((:name "r" :path "/tmp/r" :status "ok"
+                                            :match-count 1
+                                            :samples ((:file "/tmp/r/a.el" :line 3
+                                                       :text "(gethash k t)"))
+                                            :errors nil)))))))
+      (funcall handler '(:repos ["/tmp/r"] :rules ["style-gethash"])
+               (lambda (err res) (setq ast-res (list err res))))
+      (should-not (car ast-res))
+      (should (equal (plist-get (cadr ast-res) :mode) "ast-lint"))
+      (should (= (plist-get (cadr ast-res) :total_findings) 1))
+      (funcall handler '(:repos ["/tmp/r"] :pattern "gethash")
+               (lambda (err res) (setq rg-res (list err res))))
+      (should-not (car rg-res))
+      (should (equal (plist-get (cadr rg-res) :mode) "ripgrep"))
+      (should (equal (plist-get (cadr rg-res) :pattern) "gethash"))
+      (should (= (plist-get (cadr rg-res) :total_findings) 1)))))
+
 (provide 'test-builder-mcp)
 ;;; test-builder-mcp.el ends here

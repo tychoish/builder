@@ -88,14 +88,16 @@ untrusted per-repository configuration."
   check
   fix
   doc
-  examples)
+  examples
+  rg-pattern)
 
 (defvar builder-elisp-lint-rules (make-hash-table :test #'eq)
   "Hash table mapping rule ID symbols to `builder-elisp-lint-rule' structs.")
 
 ;;;; Registration and introspection
 
-(defun builder-elisp-lint--validate-rule-args (id scope severity category check fix doc)
+(defun builder-elisp-lint--validate-rule-args
+    (id scope severity category check fix doc &optional rg-pattern)
   "Validate arguments passed to `builder-elisp-define-rule'."
   (unless (and (symbolp id) id)
     (user-error "Lint rule ID must be a non-nil symbol: %S" id))
@@ -113,11 +115,14 @@ untrusted per-repository configuration."
   (when (and fix (not (functionp fix)))
     (user-error "Rule `%s' :fix must be nil or a function, got %S" id fix))
   (unless (stringp doc)
-    (user-error "Rule `%s' requires a docstring string, got %S" id doc)))
+    (user-error "Rule `%s' requires a docstring string, got %S" id doc))
+  (when (and rg-pattern (not (stringp rg-pattern)))
+    (user-error "Rule `%s' :rg-pattern must be nil or a string, got %S"
+                id rg-pattern)))
 
 (cl-defun builder-elisp-define-rule
     (id &key scope (severity 'info) (category 'style)
-        (enabled t) check fix doc examples)
+        (enabled t) check fix doc examples rg-pattern)
   "Register a declarative lint rule under ID in `builder-elisp-lint-rules'.
 SCOPE is one of `file', `form', `defun', or `ast-node'.
 SEVERITY is one of `error', `warning', or `info' (default `info').
@@ -128,9 +133,11 @@ list of finding plists (:line :message and optional :rule :severity).
 FIX is an optional function receiving the context plist and returning
 nil or an edit plist (:start :end :replacement :description).
 DOC is a required docstring.  EXAMPLES is an optional plist with
-`:bad' and `:good' lists of source code strings."
+`:bad' and `:good' lists of source code strings.
+RG-PATTERN is an optional safe superset ripgrep regex for candidate
+file prefiltering."
   (builder-elisp-lint--validate-rule-args
-   id scope severity category check fix doc)
+   id scope severity category check fix doc rg-pattern)
   (let ((rule (builder-elisp-lint-rule--create
                :id id
                :scope scope
@@ -140,7 +147,8 @@ DOC is a required docstring.  EXAMPLES is an optional plist with
                :check check
                :fix fix
                :doc doc
-               :examples examples)))
+               :examples examples
+               :rg-pattern rg-pattern)))
     (setf (map-elt builder-elisp-lint-rules id) rule)
     rule))
 

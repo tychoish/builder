@@ -295,6 +295,7 @@ binding wrappers from adding depth."
  :scope 'file
  :severity 'error
  :category 'correctness
+ :rg-pattern "\\bdefvaralias\\b"
  :doc "Ensure `defvaralias' declarations precede their `defcustom' referents."
  :check (lambda (ctx)
           (builder-elisp-lint--check-alias-order-buffer
@@ -415,6 +416,7 @@ binding wrappers from adding depth."
  :scope 'ast-node
  :severity 'info
  :category 'style
+ :rg-pattern "\\(if([[:space:]]|$)"
  :doc "Flag single-branch `if' forms that should use `when' or `unless'."
  :check (lambda (ctx)
           (when (and (builder-elisp-lint--code-node-p ctx)
@@ -431,6 +433,7 @@ binding wrappers from adding depth."
  :scope 'ast-node
  :severity 'info
  :category 'style
+ :rg-pattern "\\b(when-let|if-let)\\b"
  :doc "Flag deprecated `when-let' and `if-let' forms lacking `*'."
  :check (lambda (ctx)
           (when (and (builder-elisp-lint--code-node-p ctx)
@@ -448,6 +451,7 @@ binding wrappers from adding depth."
  :scope 'ast-node
  :severity 'info
  :category 'style
+ :rg-pattern "\\bcl-(flet|labels|loop|some|every|find-if|remove-if|remove-if-not|reduce)\\b"
  :doc "Flag disallowed `cl-lib' iteration and local-function forms."
  :check (lambda (ctx)
           (when (and (builder-elisp-lint--code-node-p ctx)
@@ -466,6 +470,7 @@ binding wrappers from adding depth."
  :scope 'ast-node
  :severity 'info
  :category 'style
+ :rg-pattern "\\b(gethash|puthash|remhash|maphash|clrhash)\\b"
  :doc "Flag direct `gethash'/`puthash' calls; prefer `map-elt'."
  :check (lambda (ctx)
           (when (and (builder-elisp-lint--code-node-p ctx)
@@ -483,6 +488,7 @@ binding wrappers from adding depth."
  :scope 'ast-node
  :severity 'info
  :category 'style
+ :rg-pattern "\\bappend\\b"
  :doc "Flag quadratic `(setq var (append var ...))' accumulation in `while'."
  :check (lambda (ctx)
           (when (and (builder-elisp-lint--code-node-p ctx)
@@ -558,6 +564,7 @@ Each match is a plist with `:line', `:start', `:end', `:old', and `:new'."
  :scope 'file
  :severity 'info
  :category 'attribution
+ :rg-pattern "^;;.*(Author|Maintainer):.*@"
  :doc "Flag configured outdated emails in leading Author/Maintainer headers."
  :check (lambda (ctx)
           (seq-map
@@ -650,6 +657,7 @@ Each match is a plist with `:line', `:start', `:end', `:old', and `:new'."
  :scope 'ast-node
  :severity 'info
  :category 'api
+ :rg-pattern "\\b(plist-get|plist-put|plist-member|lax-plist-get|lax-plist-put)\\b|&optional\\b"
  :doc "Prefer :keyword plist keys and `&key' over flag-heavy `&optional'."
  :check (lambda (ctx)
           (when (builder-elisp-lint--code-node-p ctx)
@@ -849,6 +857,7 @@ Each match is a plist with `:line', `:start', `:end', `:old', and `:new'."
  :scope 'ast-node
  :severity 'info
  :category 'style
+ :rg-pattern "\\bnth\\b"
  :doc "Flag literal positional `nth' calls; prefer `pcase-let' or structs."
  :check (lambda (ctx)
           (when-let* ((info (builder-elisp-lint--nth-match-info ctx)))
@@ -905,6 +914,7 @@ Each match is a plist with `:line', `:start', `:end', `:old', and `:new'."
  :scope 'defun
  :severity 'info
  :category 'style
+ :rg-pattern "&rest\\b"
  :doc "Flag manual parsing of `&rest' args; prefer `cl-defun' with `&key'."
  :check (lambda (ctx)
           (when-let* ((rest-sym (builder-elisp-lint--extract-rest-param

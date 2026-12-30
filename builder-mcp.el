@@ -45,6 +45,8 @@
 (declare-function builder-elisp-lint-rule-fix "builder-elisp-lint")
 (declare-function builder-elisp-lint-rule-doc "builder-elisp-lint")
 (declare-function builder-elisp-lint-fix "builder-elisp-lint")
+(declare-function builder-elisp-lint-sweep-async "builder-elisp-lint-sweep")
+(declare-function builder-elisp-lint-sweep-rg-async "builder-elisp-lint-sweep")
 (declare-function builder-scaffold-package "builder-scaffold")
 (declare-function builder-scaffold-ci "builder-scaffold")
 (declare-function builder-docs-validate "builder-docs")
@@ -819,6 +821,129 @@ DEFAULT-SUMMARY sets the default for `:summary' when omitted."
                             :files files
                             :rules rules
                             :dry-run (not apply-p))))
+
+(defun builder-mcp--lint-sample-json (sample)
+  "Convert one lint or ripgrep SAMPLE plist to JSON-serializable plist."
+  (list :file (or (plist-get sample :file) :null)
+        :line (or (plist-get sample :line) 0)
+        :severity (or (plist-get sample :severity) :null)
+        :message (or (plist-get sample :message) (plist-get sample :text) :null)
+        :fixable (if (plist-get sample :fixable) t :false)))
+
+(defun builder-mcp--lint-sweep-json (summary)
+  "Convert AST or ripgrep sweep SUMMARY plist to JSON-serializable plist."
+  (let* ((mode (or (plist-get summary :mode) "ast-lint"))
+         (rules (vconcat
+                 (seq-map (lambda (r)
+                            (list :rule (symbol-name (plist-get r :rule))
+                                  :count (or (plist-get r :count) 0)
+                                  :repo_count (or (plist-get r :repo-count) 0)
+                                  :severity (or (plist-get r :severity) "info")
+                                  :category (or (plist-get r :category) "style")
+                                  :fixable (if (plist-get r :fixable) t :false)
+                                  :sample (if-let* ((s (plist-get r :sample)))
+                                              (builder-mcp--lint-sample-json s)
+                                            :null)))
+                          (plist-get summary :rules-summary))))
+         (raw-repos (or (plist-get summary :repos)
+                        (plist-get summary :targets)))
+         (repos
+          (vconcat
+           (seq-map
+            (lambda (snap)
+              (if (equal mode "ripgrep")
+                  (list :repo (or (plist-get snap :name) :null)
+                        :path (or (plist-get snap :path) :null)
+                        :status (or (plist-get snap :status) "ok")
+                        :match_count (or (plist-get snap :match-count) 0)
+                        :samples (vconcat
+                                  (seq-map #'builder-mcp--lint-sample-json
+                                           (plist-get snap :samples)))
+                        :errors (vconcat (plist-get snap :errors)))
+                (let ((counts-obj
+                       (seq-mapcat
+                        (pcase-lambda (`(,rule . ,cnt))
+                          (list (intern (concat ":" (symbol-name rule))) cnt))
+                        (plist-get snap :counts)))
+                      (samples-obj
+                       (seq-mapcat
+                        (pcase-lambda (`(,rule . ,items))
+                          (list (intern (concat ":" (symbol-name rule)))
+                                (vconcat
+                                 (seq-map #'builder-mcp--lint-sample-json
+                                          items))))
+                        (plist-get snap :samples))))
+                  (list :repo (or (plist-get snap :repo) :null)
+                        :path (or (plist-get snap :path) :null)
+                        :head (or (plist-get snap :head) :null)
+                        :dirty (if (plist-get snap :dirty-p) t :false)
+                        :status (or (plist-get snap :status) "ok")
+                        :cached (if (plist-get snap :cached) t :false)
+                        :rg_prefiltered (if (plist-get snap :rg-prefiltered) t :false)
+                        :files_scanned (or (plist-get snap :files-scanned) 0)
+                        :elapsed_ms (or (plist-get snap :elapsed-ms) 0)
+                        :config_file (or (plist-get snap :config-file) :null)
+                        :fixable_rules (vconcat
+                                        (seq-map #'symbol-name
+                                                 (plist-get snap :fixable-rules)))
+                        :counts (if counts-obj counts-obj :null)
+                        :samples (if samples-obj samples-obj :null)
+                        :errors (vconcat (plist-get snap :errors))))))
+            raw-repos))))
+    (list :mode mode
+          :pattern (or (plist-get summary :pattern) :null)
+          :engine_dir (or (plist-get summary :engine-dir) :null)
+          :rg_prefiltered (if (plist-get summary :rg-prefiltered) t :false)
+          :elapsed_ms (or (plist-get summary :elapsed-ms) 0)
+          :repo_count (or (plist-get summary :repo-count)
+                          (plist-get summary :target-count)
+                          0)
+          :cached_count (or (plist-get summary :cached-count) 0)
+          :error_count (or (plist-get summary :error-count) 0)
+          :total_findings (or (plist-get summary :total-findings)
+                              (plist-get summary :total-matches)
+                              0)
+          :rules rules
+          :repos repos)))
+
+(mcpkit-register-tool 'elisp_lint_sweep 'builder
+  :description "Read-only multi-repo Elisp lint or aggregated ripgrep sweep over an explicit list of repository paths. Orchestrates grepx-multi for pattern sweeps and candidate prefiltering (using each rule's :rg-pattern slot) and runs builder-elisp-lint in isolated batch subprocesses. Never modifies repository files."
+  :async t
+  :input-schema '(:type "object"
+                  :properties (:repos (:type "array" :items (:type "string")
+                                       :description "Repository directory paths to sweep")
+                               :rules (:type "array" :items (:type "string")
+                                       :description "Optional lint rule IDs to restrict AST sweep")
+                               :pattern (:type "string"
+                                         :description "Optional ripgrep regex for fast multi-repo sweep via grepx-multi")
+                               :max_samples (:type "integer"
+                                             :description "Max sample findings per rule/repo (default 5)")
+                               :refresh (:type "boolean"
+                                         :description "Bypass per-repo HEAD/dirty cache"))
+                  :required ["repos"])
+  (require 'builder-elisp-lint-sweep)
+  (condition-case err
+      (let ((repos (builder-mcp--list (plist-get args :repos)))
+            (rules (builder-mcp--list (plist-get args :rules)))
+            (pattern (plist-get args :pattern))
+            (max-samples (plist-get args :max_samples))
+            (refresh (builder-mcp--flag args :refresh nil)))
+        (unless repos
+          (user-error "Argument `repos' must contain at least one directory"))
+        (if (and (stringp pattern) (not (string-empty-p pattern)))
+            (builder-elisp-lint-sweep-rg-async
+             pattern repos
+             (lambda (summary)
+               (funcall done nil (builder-mcp--lint-sweep-json summary)))
+             :max-samples (or max-samples 5))
+          (builder-elisp-lint-sweep-async
+           repos
+           (lambda (summary)
+             (funcall done nil (builder-mcp--lint-sweep-json summary)))
+           :rules rules
+           :refresh refresh
+           :max-samples (or max-samples 5))))
+    (error (funcall done (error-message-string err) nil))))
 
 (mcpkit-register-tool 'elisp_validate 'builder
   :description "Pre-commit CI validation gate for an Elisp package or Emacs config in one call: runs isolated async fresh --batch strict preflight (check-parens, byte-compile with free-vars/docstrings-wide matching CI fail-on-warning, and static checks separating CI-gating errors from advisory \"info\" complexity/style findings) plus isolated ERT tests. Defaults to summary=true and min_severity=\"warning\" so findings stay compact while rolling advisory style checks into style_summary; pass min_severity=\"info\" or summary=false for full findings. Pass target_id to proxy-forward asynchronously to a registered mcpkit-proxy daemon/sprite."
