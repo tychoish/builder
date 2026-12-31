@@ -1208,25 +1208,40 @@ Calls `builder-org-babel-execute-file' on each file found by
 
 
 
-(defun builder--eliscript-command (directory fn)
-  "Return a batch Emacs command running FN on Eliscript DIRECTORY."
+(defun builder--eliscript-command (directory fn &optional library)
+  "Return a batch Emacs command running FN on Eliscript DIRECTORY.
+LIBRARY defaults to `webx-build'."
   (let* ((dir (expand-file-name directory))
+         (lib (or library "webx-build"))
          (load-arg (if (file-readable-p (expand-file-name "webx-build.el" dir))
                        (format "-L %s " (shell-quote-argument dir))
                      "--eval '(package-initialize)' ")))
     (format "emacs -Q --batch %s--eval %s"
             load-arg
             (shell-quote-argument
-             (format "(progn (require 'webx-build) (princ (%s %S)) (terpri))"
-                     fn dir)))))
+             (format "(progn (require '%s) (princ (%s %S)) (terpri))"
+                     lib fn dir)))))
+
+(defun builder--eliscript-cdp-command (directory files)
+  "Return a batch Emacs command running CDP ERT FILES in DIRECTORY."
+  (let* ((dir (expand-file-name directory))
+         (load-arg (if (file-readable-p (expand-file-name "webx-build.el" dir))
+                       (format "-L %s " (shell-quote-argument dir))
+                     "--eval '(package-initialize)' "))
+         (loads (mapconcat (lambda (f) (format "-l %s" (shell-quote-argument f)))
+                           files " ")))
+    (format "emacs -Q --batch %s%s -f ert-run-tests-batch-and-exit"
+            load-arg loads)))
 
 (defun builder--eliscript-candidates-for-dir (dir)
   "Return `builder-candidate' entries for Eliscript project DIR."
-  (let ((test-dir (expand-file-name "test/frontend" dir))
-        (has-eli-tests (and (file-directory-p (expand-file-name "test/frontend" dir))
-                            (directory-files (expand-file-name "test/frontend" dir)
-                                             nil "\\.test\\.eli\\'")))
-        (has-playwright (file-readable-p (expand-file-name "playwright.config.mjs" dir))))
+  (let* ((test-dir (expand-file-name "test/frontend" dir))
+         (has-eli-tests (and (file-directory-p test-dir)
+                             (directory-files test-dir nil "\\.test\\.eli\\'")))
+         (cdp-dir (expand-file-name "test/browser-cdp" dir))
+         (cdp-files (and (file-directory-p cdp-dir)
+                         (directory-files cdp-dir t "\\`test-.*\\.el\\'")))
+         (has-playwright (file-readable-p (expand-file-name "playwright.config.mjs" dir))))
     (delq nil
           (list
            (make-builder-candidate
@@ -1253,9 +1268,22 @@ Calls `builder-org-babel-execute-file' on each file found by
            (when (file-directory-p test-dir)
              (make-builder-candidate
               :name "eliscript test"
+              :command (builder--eliscript-command
+                        dir "webx-test-frontend-browser" "webx-test-browser")
+              :directory dir
+              :annotation "run frontend unit tests in headless Chromium"))
+           (when (file-directory-p test-dir)
+             (make-builder-candidate
+              :name "eliscript test-node"
               :command (builder--eliscript-command dir "webx-test-frontend")
               :directory dir
-              :annotation "build and run frontend unit tests via webx-build"))
+              :annotation "build and run frontend unit tests via node --test"))
+           (when cdp-files
+             (make-builder-candidate
+              :name "eliscript test-cdp"
+              :command (builder--eliscript-cdp-command dir cdp-files)
+              :directory dir
+              :annotation "run pure-Elisp CDP browser E2E tests"))
            (when has-playwright
              (make-builder-candidate
               :name "eliscript test-browser"
