@@ -931,5 +931,75 @@ Reads `:email-replacements' from CONFIG.  Only scans `;;' `Author:' and
                  :good '("(defun f (&rest args) (apply #'list args))"
                          "(cl-defun f (&key foo) foo)")))
 
+;;;; Rule: style-collapsible-when-let and style-double-negation
+
+(defun builder-elisp-lint--literal-binding-p (binding)
+  "Return non-nil when `let' BINDING assigns only a constant literal."
+  (pcase binding
+    (`(,_sym ,val)
+     (or (booleanp val)
+         (numberp val)
+         (stringp val)
+         (keywordp val)
+         (and (consp val) (eq (car val) 'quote))))
+    (_ t)))
+
+(builder-elisp-define-rule
+ 'style-collapsible-when-let
+ :scope 'ast-node
+ :severity 'info
+ :category 'style
+ :pattern "\\(when[[:space:]]"
+ :doc "Flag nested `when'/`let'/`when' forms that can be flattened."
+ :check (lambda (ctx)
+          (when (and (builder-elisp-lint--code-node-p ctx)
+                     (eq (plist-get ctx :head) 'when))
+            (pcase (plist-get ctx :form)
+              (`(when ,_c1 (when ,_c2 . ,_))
+               (list (list :line (plist-get ctx :line)
+                           :message "Nested `when' forms can combine conditions with `(when (and ...) ...)'")))
+              (`(when ,_cond (let ,bindings (when ,_c2 . ,_)))
+               (when (and (listp bindings)
+                          bindings
+                          (not (seq-every-p
+                                #'builder-elisp-lint--literal-binding-p
+                                bindings)))
+                 (list (list :line (plist-get ctx :line)
+                             :message "Nested `when'/`let'/`when' can often flatten using `when-let*' or combined guards"))))
+              (`(when ,_cond (let ,bindings . ,_))
+               (when (and (listp bindings)
+                          (= (length bindings) 1)
+                          (not (builder-elisp-lint--literal-binding-p
+                                (car bindings))))
+                 (list (list :line (plist-get ctx :line)
+                             :message "Nested `when'/`let' can often flatten using `when-let*'")))))))
+ :examples (list :bad '("(defun f (a b) (when a (when b (message \"hi\"))))"
+                        "(defun g (a x) (when a (let ((v x)) (message \"%s\" v))))")
+                 :good '("(defun f (a b) (when (and a b) (message \"hi\")))"
+                         "(defun g (x) (when-let* ((v x)) (message \"%s\" v)))"
+                         "(defun h (c) (when c (let ((save-silently t)) (save-buffer))))")))
+
+(builder-elisp-define-rule
+ 'style-double-negation
+ :scope 'ast-node
+ :severity 'info
+ :category 'style
+ :pattern "\\((not[[:space:]]+\\(not|null[[:space:]]+\\(null)\\b"
+ :doc "Flag double-negation forms like `(not (not X))' or `(null (null X))'."
+ :check (lambda (ctx)
+          (when (and (builder-elisp-lint--code-node-p ctx)
+                     (memq (plist-get ctx :head) '(not null)))
+            (pcase (plist-get ctx :form)
+              (`(,(and outer (or 'not 'null))
+                 (,inner ,_))
+               (when (eq outer inner)
+                 (list (list :line (plist-get ctx :line)
+                             :message (format "Double negation `(%s (%s ...))' can often simplify (or use `(and X t)' to normalize)"
+                                              outer inner))))))))
+ :examples (list :bad '("(defun f (x) (when (not (not x)) t))"
+                        "(defun g (x) (null (null x)))")
+                 :good '("(defun f (x) (when x t))"
+                         "(defun g (x) (not (null x)))")))
+
 (provide 'builder-elisp-lint-rules)
 ;;; builder-elisp-lint-rules.el ends here

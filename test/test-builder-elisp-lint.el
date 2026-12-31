@@ -413,6 +413,37 @@
            (lines (seq-map (lambda (f) (plist-get f :line)) hits)))
       (should (equal lines '(1 2))))))
 
+(ert-deftest builder-lint-test/style-collapsible-when-let-and-double-negation ()
+  "New nesting and double-negation rules flag code and skip noise/data."
+  (with-temp-buffer
+    (insert "(defun f-nested-when (a b) (when a (when b (message \"hi\"))))\n"
+            "(defun f-when-let (a x) (when a (let ((v x)) (message \"%s\" v))))\n"
+            "(defun f-when-let-when (a b x) (when a (let ((v x)) (when b v))))\n"
+            "(defun f-ok-multi (a b) (when a (message \"1\") (when b 2)))\n"
+            "(defun f-ok-dyn (c) (when c (let ((save-silently t)) (save-buffer))))\n"
+            "(defun f-ok-when-let (x) (when-let* ((v x)) v))\n"
+            "(defun f-quoted () '(when a (when b c)))\n"
+            "(defun f-dneg-1 (x) (when (not (not x)) t))\n"
+            "(defun f-dneg-2 (x) (null (null x)))\n"
+            "(defun f-ok-not-null (x) (not (null x)))\n"
+            "(defun f-dneg-quoted () '(not (not x)))\n"
+            "(defun f-dneg-ignored (x) (not (not x))) ; builder-lint: ignore style-double-negation -- boolean coercion\n")
+    (delay-mode-hooks (emacs-lisp-mode))
+    (let* ((when-hits (builder-elisp-lint-buffer
+                       (current-buffer)
+                       :rules '(style-collapsible-when-let)))
+           (when-lines (seq-map (lambda (f) (plist-get f :line)) when-hits))
+           (dneg-hits (builder-elisp-lint-buffer
+                       (current-buffer)
+                       :rules '(style-double-negation)))
+           (dneg-lines (seq-map (lambda (f) (plist-get f :line)) dneg-hits)))
+      (should (equal when-lines '(1 2 3)))
+      (should (seq-every-p (lambda (f) (equal (plist-get f :severity) "info"))
+                           when-hits))
+      (should (equal dneg-lines '(8 9)))
+      (should (seq-every-p (lambda (f) (equal (plist-get f :severity) "info"))
+                           dneg-hits)))))
+
 (ert-deftest builder-lint-test/standalone-no-builder-deps ()
   "Lint engine and rules load with zero other `builder-*' dependencies."
   (let ((dir (file-name-directory (locate-library "builder-elisp-lint"))))
