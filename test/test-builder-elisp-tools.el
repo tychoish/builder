@@ -1094,10 +1094,14 @@
         "(defun demo-d (a b c d e) \"Doc.\" (when a (when b (when c (when d (when e 1))))))")
       "\n"))
     (let* ((builder-elisp-check-use-cache nil)
-           (compact (builder-elisp-check-package tmp :tools '(static) :summary t))
-           (one (builder-elisp-check-package tmp :tools '(static) :summary t :max-samples 1))
-           (zero (builder-elisp-check-package tmp :tools '(static) :summary t :max-samples 0))
-           (full (builder-elisp-check-package tmp :tools '(static) :summary t :min-severity "info"))
+           (compact (builder-elisp-check-package
+                     tmp :tools '(static) :rules '(max-nesting-depth) :summary t))
+           (one (builder-elisp-check-package
+                 tmp :tools '(static) :rules '(max-nesting-depth) :summary t :max-samples 1))
+           (zero (builder-elisp-check-package
+                  tmp :tools '(static) :rules '(max-nesting-depth) :summary t :max-samples 0))
+           (full (builder-elisp-check-package
+                  tmp :tools '(static) :rules '(max-nesting-depth) :summary t :min-severity "info"))
            (group (car (append (plist-get compact :style_summary) nil)))
            (group-one (car (append (plist-get one :style_summary) nil)))
            (group-zero (car (append (plist-get zero :style_summary) nil))))
