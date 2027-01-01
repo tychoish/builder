@@ -1001,5 +1001,37 @@ Reads `:email-replacements' from CONFIG.  Only scans `;;' `Author:' and
                  :good '("(defun f (x) (when x t))"
                          "(defun g (x) (not (null x)))")))
 
+(defconst builder-elisp-lint--org-search-heads
+  '(re-search-forward re-search-backward looking-at looking-at-p
+                      string-match string-match-p)
+  "Regexp matching functions checked by `style-org-raw-heading-regex'.")
+
+(defun builder-elisp-lint--org-heading-pattern-p (arg)
+  "Return non-nil when ARG looks like a raw Org heading regexp."
+  (or (eq arg 'org-heading-regexp)
+      (and (stringp arg)
+           (string-match-p "\\`\\^\\\\\\*+" arg))))
+
+(builder-elisp-define-rule
+ 'style-org-raw-heading-regex
+ :scope 'ast-node
+ :severity 'info
+ :category 'style
+ :pattern "\\(?:org-heading-regexp\\|\\^\\\\\\\\\\*\\+\\)"
+ :doc "Flag regex searches for Org headings; prefer native Org APIs."
+ :check (lambda (ctx)
+          (when (and (builder-elisp-lint--code-node-p ctx)
+                     (memq (plist-get ctx :head)
+                           builder-elisp-lint--org-search-heads))
+            (when-let* ((form (plist-get ctx :form))
+                        (arg (cadr form))
+                        ((builder-elisp-lint--org-heading-pattern-p arg)))
+              (list (list :line (plist-get ctx :line)
+                          :message "Avoid raw Org heading regex; use `org-map-entries', `org-element-map', or `org-at-heading-p'")))))
+ :examples (list :bad '("(defun f () (re-search-forward org-heading-regexp nil t))"
+                        "(defun g () (re-search-forward \"^\\\\*+ \" nil t))")
+                 :good '("(defun f () (org-map-entries #'point t nil))"
+                         "(defun g () (org-at-heading-p))")))
+
 (provide 'builder-elisp-lint-rules)
 ;;; builder-elisp-lint-rules.el ends here

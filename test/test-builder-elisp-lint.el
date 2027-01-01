@@ -463,5 +463,22 @@
                    (should (eq feat 'builder-elisp-lint)))))))))
      '("builder-elisp-lint.el" "builder-elisp-lint-rules.el"))))
 
+(ert-deftest builder-lint-test/style-org-raw-heading-regex ()
+  "style-org-raw-heading-regex flags raw Org heading regexes and skips data."
+  (with-temp-buffer
+    (insert "(defun f-re () (re-search-forward org-heading-regexp nil t))\n"
+            "(defun f-str () (re-search-forward \"^\\\\*+ \" nil t))\n"
+            "(defun f-ok-api () (org-map-entries #'point t nil))\n"
+            "(defun f-ok-other () (re-search-forward \"^foo\" nil t))\n"
+            "(defun f-quoted () '(re-search-forward org-heading-regexp nil t))\n"
+            "(defun f-ignored () (re-search-forward org-heading-regexp nil t)) ; builder-lint: ignore style-org-raw-heading-regex -- fast pre-scan\n")
+    (delay-mode-hooks (emacs-lisp-mode))
+    (let* ((hits (builder-elisp-lint-buffer
+                  (current-buffer) :rules '(style-org-raw-heading-regex)))
+           (lines (seq-map (lambda (f) (plist-get f :line)) hits)))
+      (should (equal lines '(1 2)))
+      (should (seq-every-p (lambda (f) (equal (plist-get f :severity) "info"))
+                           hits)))))
+
 (provide 'test-builder-elisp-lint)
 ;;; test-builder-elisp-lint.el ends here
