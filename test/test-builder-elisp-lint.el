@@ -480,5 +480,26 @@
       (should (seq-every-p (lambda (f) (equal (plist-get f :severity) "info"))
                            hits)))))
 
+(ert-deftest builder-lint-test/let-underscore-guard ()
+  "let-underscore-guard flags `(_ expr)' in `*-let*' forms and skips safe uses."
+  (with-temp-buffer
+    (insert "(defun f-when-star (p x) (when-let* ((_ (pred p)) (v x)) v))\n"
+            "(defun f-if-star (p x) (if-let* ((_ (pred p)) (v x)) v 0))\n"
+            "(defun f-and-star (p x) (and-let* ((_ (pred p)) (v x)) v))\n"
+            "(defun f-when (p x) (when-let ((_ (pred p))) x))\n"
+            "(defun f-if (p x) (if-let ((_ (pred p))) x nil))\n"
+            "(defun f-multi (a b) (when-let* ((_ a) (_ b)) t))\n"
+            "(defun f-ok-anon (p x) (when-let* (((pred p)) (v x)) v))\n"
+            "(defun f-ok-let-star (x) (let* ((_ (side-effect x))) x))\n"
+            "(defun f-ok-quoted () '(when-let* ((_ x)) x))\n"
+            "(defun f-ok-ignored (p x) (when-let* ((_ (pred p)) (v x)) v)) ; builder-lint: ignore let-underscore-guard -- Emacs 30+ only\n")
+    (delay-mode-hooks (emacs-lisp-mode))
+    (let* ((hits (builder-elisp-lint-buffer
+                  (current-buffer) :rules '(let-underscore-guard)))
+           (lines (seq-map (lambda (f) (plist-get f :line)) hits)))
+      (should (equal lines '(1 2 3 4 5 6 6)))
+      (should (seq-every-p (lambda (f) (equal (plist-get f :severity) "info"))
+                           hits)))))
+
 (provide 'test-builder-elisp-lint)
 ;;; test-builder-elisp-lint.el ends here

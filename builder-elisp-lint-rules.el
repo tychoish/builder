@@ -950,7 +950,7 @@ Reads `:email-replacements' from CONFIG.  Only scans `;;' `Author:' and
  :severity 'info
  :category 'style
  :pattern "\\(when[[:space:]]"
- :doc "Flag nested `when'/`let'/`when' forms that can be flattened."
+ :doc "Flag nested `when'/`let'/`when' forms; use `((expr))' guards in `when-let*'."
  :check (lambda (ctx)
           (when (and (builder-elisp-lint--code-node-p ctx)
                      (eq (plist-get ctx :head) 'when))
@@ -965,19 +965,20 @@ Reads `:email-replacements' from CONFIG.  Only scans `;;' `Author:' and
                                 #'builder-elisp-lint--literal-binding-p
                                 bindings)))
                  (list (list :line (plist-get ctx :line)
-                             :message "Nested `when'/`let'/`when' can often flatten using `when-let*' or combined guards"))))
+                             :message "Nested `when'/`let'/`when' can often flatten using `when-let*' (use `((expr))', not `(_ expr)', for guards)"))))
               (`(when ,_cond (let ,bindings . ,_))
                (when (and (listp bindings)
                           (= (length bindings) 1)
                           (not (builder-elisp-lint--literal-binding-p
                                 (car bindings))))
                  (list (list :line (plist-get ctx :line)
-                             :message "Nested `when'/`let' can often flatten using `when-let*'")))))))
+                             :message "Nested `when'/`let' can often flatten using `when-let*' (use `((expr))', not `(_ expr)', for guards)")))))))
  :examples (list :bad '("(defun f (a b) (when a (when b (message \"hi\"))))"
                         "(defun g (a x) (when a (let ((v x)) (message \"%s\" v))))")
                  :good '("(defun f (a b) (when (and a b) (message \"hi\")))"
                          "(defun g (x) (when-let* ((v x)) (message \"%s\" v)))"
-                         "(defun h (c) (when c (let ((save-silently t)) (save-buffer))))")))
+                         "(defun h (c) (when c (let ((save-silently t)) (save-buffer))))"
+                         "(defun k (p x) (when-let* (((pred p)) (v x)) v))")))
 
 (builder-elisp-define-rule
  'style-double-negation
@@ -1032,6 +1033,48 @@ Reads `:email-replacements' from CONFIG.  Only scans `;;' `Author:' and
                         "(defun g () (re-search-forward \"^\\\\*+ \" nil t))")
                  :good '("(defun f () (org-map-entries #'point t nil))"
                          "(defun g () (org-at-heading-p))")))
+
+(defconst builder-elisp-lint--guard-let-heads
+  '(when-let* if-let* and-let* when-let if-let)
+  "Binding-guard macros checked by `let-underscore-guard'.")
+
+(defun builder-elisp-lint--underscore-guard-bindings (form)
+  "Return `(_ expr)' bindings found in binding-guard FORM."
+  (let ((bindings (and (consp (cdr form)) (listp (cadr form)) (cadr form)))
+        (hits nil))
+    (while (consp bindings)
+      (let ((binding (pop bindings)))
+        (when (and (consp binding)
+                   (eq (car binding) '_)
+                   (consp (cdr binding)))
+          (push binding hits))))
+    (nreverse hits)))
+
+(builder-elisp-define-rule
+ 'let-underscore-guard
+ :scope 'ast-node
+ :severity 'info
+ :category 'correctness
+ :pattern "\\b(when-let|if-let|and-let)\\b"
+ :doc "Flag `(_ expr)' bindings in `*-let*' forms; use `((expr))' for Emacs 29."
+ :check (lambda (ctx)
+          (when (and (builder-elisp-lint--code-node-p ctx)
+                     (memq (plist-get ctx :head)
+                           builder-elisp-lint--guard-let-heads))
+            (let ((head (plist-get ctx :head))
+                  (line (plist-get ctx :line))
+                  (bad (builder-elisp-lint--underscore-guard-bindings
+                        (plist-get ctx :form))))
+              (seq-map
+               (lambda (_)
+                 (list :line line
+                       :message (format "`%s' binds `_', which fails byte-compile on Emacs 29.4; use `((expr))' instead"
+                                        head)))
+               bad))))
+ :examples (list :bad '("(defun f (p x) (when-let* ((_ (pred p)) (v x)) v))"
+                        "(defun g (p x) (if-let* ((_ (pred p)) (v x)) v 0))")
+                 :good '("(defun f (p x) (when-let* (((pred p)) (v x)) v))"
+                         "(defun g (x) (let* ((_ (side-effect x))) x))")))
 
 (provide 'builder-elisp-lint-rules)
 ;;; builder-elisp-lint-rules.el ends here
